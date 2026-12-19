@@ -25,7 +25,7 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -49,7 +49,7 @@ const { costOfUsage, priceFor, isPeakTime, nextPeakChange, resolveVendor, resolv
 // plan-balance 在 WorkBuddy 分支已冻结：只保留两个出口（readPlanBalance/turnPlanUsage），
 // 恒返回「宿主无此项」。GLM Plan 日志解析相关的断言在本文件里已按迁移要求删除。
 const { readPlanBalance, turnPlanUsage } = await import('../lib/plan-balance.mjs')
-const { getPath, TEMPLATES, fetchFromTemplate, pickVendorBalance, listVendorStatus } = await import('../lib/vendors.mjs')
+const { getPath, TEMPLATES, fetchFromTemplate, pickVendorBalance, listVendorStatus, refreshVendorStatus } = await import('../lib/vendors.mjs')
 const { isBlockedHost } = await import('../lib/blocked-host.mjs')
 const { matchTemplateId, buildProviderEntries, invalidateDiscoverCache } = await import('../lib/discover.mjs')
 const { balanceSplit, computeTodayUsage, resolveTodayUsage, pickBalanceInfo, platformUsageUrl } = await import('../lib/balance.mjs')
@@ -59,6 +59,7 @@ const { MODEL_ROLE_RULES, roleIdForModel, BUILTIN_ROLES } = await import('../lib
 const { findApiKey, readPluginConfig } = await import('../lib/credentials.mjs')
 const { resolveBillingSource, isNightOffpeak, resolveHostBillingSource } = await import('../lib/source.mjs')
 const { readLatestTurn, resolveSession, readContextUsage, usageFromRawUsage, CREDIT_CURRENCY } = await import('../lib/turn-cost.mjs')
+const { nodeBin } = await import('../lib/service.mjs')
 
 // ---------- 宿主侧凭据候选位 fixture（discover.mjs 扫描的地方） ----------
 // WorkBuddy 没有 ZCode 的 provider_config.json / zcode-builtin.json 模板继承；
@@ -1983,6 +1984,9 @@ const serverEnv = {
   CMDGO_DIR: path.join(tmpHome, 'cmdgo-empty'),
   // 版本自检会向镜像发真实请求：测试环境整个关掉（见 lib/update.mjs 的 startAutoCheck）
   WHALE_DISABLE_UPDATE_CHECK: '1',
+  // 厂商模板的远程取数（余额 / 配额）一律关掉：fixture 里放了占位 key，
+  // 不能让它们被发往真实厂商；模板解析与取数逻辑另有注入桩的单测覆盖
+  WHALE_DISABLE_VENDOR_FETCH: '1',
 }
 let childLog = ''
 function spawnServer() {
@@ -2487,9 +2491,12 @@ try {
     JSON.stringify({ openaiKind: byId.openai && byId.openai.kind, ollamaKind: byId.ollama && byId.ollama.kind })
   )
   check(
-    '自动发现命中 bigmodel 规则（key 来自 settings.json 的 pluginConfigs）',
-    byId['bigmodel-glm'] && byId['bigmodel-glm'].available === true && String(byId['bigmodel-glm'].keySource || '').indexOf('plugin-config:') === 0,
-    byId['bigmodel-glm'] ? JSON.stringify({ available: byId['bigmodel-glm'].available, keySource: byId['bigmodel-glm'].keySource }) : '缺失'
+    '自动发现命中 bigmodel 规则（key 来自 settings.json 的 pluginConfigs；测试环境下远程取数被闸住）',
+    byId['bigmodel-glm'] && byId['bigmodel-glm'].kind === 'balance' &&
+      String(byId['bigmodel-glm'].keySource || '').indexOf('plugin-config:') === 0 &&
+      byId['bigmodel-glm'].available === false &&
+      String(byId['bigmodel-glm'].reason || '').indexOf('禁用出网') !== -1,
+    byId['bigmodel-glm'] ? JSON.stringify({ kind: byId['bigmodel-glm'].kind, available: byId['bigmodel-glm'].available, keySource: byId['bigmodel-glm'].keySource }) : '缺失'
   )
   check(
     '本地网关/加密凭据被跳过：deepseek 走 NO_KEY 快速路径不出网',
@@ -2503,6 +2510,363 @@ try {
   )
   // （迁移删除）「Plan 模板走日志源」：zcode-plan 模板已随 plan-balance 冻结一并从
   // vendors.mjs 删除，WorkBuddy 侧无对应物。已在清单完整性断言里去掉该 id。
+
+  // 单模板强制刷新路由（issue #18 讨论）：?refresh=1&template=<id> 只打一个模板，
+  // 不把 force 放大到全部 45 个——余额接口与配额接口的限流/并发策略不同。出网闸
+  // 开着时如实回「已禁用出网」（与整表轮询同一口径），不误报余额。
+  const single = await getJson(port, '/whale/vendors.json?refresh=1&template=bigmodel-glm')
+  check(
+    '单模板刷新路由：只回该模板本身（id=bigmodel-glm），出网闸下如实不可用',
+    single && single.id === 'bigmodel-glm' && single.kind === 'balance' &&
+      single.available === false && String(single.reason || '').indexOf('禁用出网') !== -1,
+    JSON.stringify(single)
+  )
+  const unknownTpl = await getJson(port, '/whale/vendors.json?refresh=1&template=no-such-template')
+  check(
+    '单模板刷新路由：未知模板回「未知模板」原因，不抛 500',
+    unknownTpl && unknownTpl.ok === false && unknownTpl.available === false &&
+      String(unknownTpl.reason || '').indexOf('未知模板') !== -1,
+    JSON.stringify(unknownTpl)
+  )
+  // 显式带了 template 但值为空白：绝不回落整表强制刷新（45 个模板连发的强制取数
+  // 不能被一个打错的 URL 触发），回 400 让调用方看到参数错误
+  const blankRes = await fetch('http://127.0.0.1:' + port + '/whale/vendors.json?refresh=1&template=')
+  const blankTpl = await blankRes.json().catch(() => null)
+  check(
+    '单模板刷新路由：template 显式传空回 400，不回落整表强制刷新',
+    blankRes.status === 400 && blankTpl && blankTpl.ok === false && /template 参数为空/.test(blankTpl.error || ''),
+    JSON.stringify({ status: blankRes.status, body: blankTpl })
+  )
+
+  // 智谱现金余额（issue #18）：模板结构 / 响应围栏 / 注入桩取数 / 会话映射 / 展示降级。
+  // 实测依据：账户报表接口无鉴权时返回 HTTP 200 + {code:1001}（不是 401），所以
+  // pick 必须先判 success/code 再取字段——只看 HTTP 状态会把错误包当余额。
+  {
+    const tpl = TEMPLATES['bigmodel-glm']
+    check(
+      '智谱余额模板：kind=balance，host 显式声明为 www.bigmodel.cn，URL 是账户报表接口',
+      !!(tpl && tpl.kind === 'balance' && tpl.balance) &&
+        tpl.balance.host === 'www.bigmodel.cn' &&
+        tpl.balance.url === 'https://www.bigmodel.cn/api/biz/account/query-customer-account-report' &&
+        tpl.balance.auth === 'Bearer {key}',
+      JSON.stringify(tpl && { kind: tpl.kind, host: tpl.balance && tpl.balance.host })
+    )
+    const pickGlm = tpl.balance.pick
+    check(
+      '智谱余额 pick：成功包取 availableBalance（CNY）；错误包 / 缺字段 / 非数字 / 非 200 code 一律 null',
+      (() => {
+        const ok = pickGlm({ code: 200, success: true, data: { availableBalance: 12.5 } })
+        const str = pickGlm({ code: 200, success: true, data: { availableBalance: '8.8' } })
+        const authErr = pickGlm({ code: 1001, success: false, msg: 'Header中未收到Authorization参数' })
+        const noData = pickGlm({ code: 200, success: true })
+        const badField = pickGlm({ code: 200, success: true, data: { availableBalance: 'n/a' } })
+        const badCode = pickGlm({ code: 401, data: { availableBalance: 1 } })
+        return (
+          ok && ok.amount === 12.5 && ok.currency === 'CNY' &&
+          str && str.amount === 8.8 &&
+          authErr === null && noData === null && badField === null && badCode === null
+        )
+      })(),
+      ''
+    )
+    // 注入桩：出站 URL / Bearer 头 / redirect:error 都按模板声明走，不触发真实请求
+    let seen = null
+    const stubFetch = async (url, init) => {
+      seen = {
+        url: String(url),
+        auth: init && init.headers && init.headers.Authorization,
+        redirect: init && init.redirect,
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({ code: 200, success: true, data: { availableBalance: 23.4 } })
+        },
+      }
+    }
+    const fetched = await fetchFromTemplate(tpl, 'sk-selftest-placeholder', { fetchImpl: stubFetch })
+    check(
+      '智谱余额取数：注入桩走通，Bearer 头与 redirect:error 都正确',
+      !!fetched && fetched.ok === true && fetched.balance === 23.4 && fetched.currency === 'CNY' &&
+        !!seen && seen.url === tpl.balance.url && seen.auth === 'Bearer sk-selftest-placeholder' && seen.redirect === 'error',
+      JSON.stringify({ fetched, seen })
+    )
+    // 整条状态链：listVendorStatus 注入桩 → kind/available/balance（不写入 5 分钟缓存）
+    const listStub = await listVendorStatus(true, { fetchImpl: stubFetch })
+    const bm = (listStub.vendors || []).find((v) => v.id === 'bigmodel-glm')
+    check(
+      '智谱余额（listVendorStatus 注入桩）：available=true、balance=23.4、kind=balance',
+      !!bm && bm.available === true && bm.balance === 23.4 && bm.kind === 'balance',
+      JSON.stringify(bm && { available: bm.available, balance: bm.balance })
+    )
+    const failStub = async () => {
+      throw new Error('connect timeout')
+    }
+    const listFail = await listVendorStatus(true, { fetchImpl: failStub })
+    const bmFail = (listFail.vendors || []).find((v) => v.id === 'bigmodel-glm')
+    check(
+      '智谱余额：取数失败 → available=false 且带原因（cli vendors / 面板不误报可用）',
+      !!bmFail && bmFail.available === false && !!bmFail.reason,
+      JSON.stringify(bmFail && { available: bmFail.available, reason: bmFail.reason })
+    )
+    check(
+      '会话映射：MODEL_VENDOR_BALANCE_TEMPLATES 把 glm 指向 bigmodel-glm（服务端源码钉）',
+      /glm: \['bigmodel-glm'\]/.test(fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'server.mjs'), 'utf8'))
+    )
+    check(
+      'pickVendorBalance：按模板优先级取到智谱余额（amount/currency 完整）',
+      (() => {
+        const got = pickVendorBalance([{ id: 'bigmodel-glm', ok: true, balance: 23.4, currency: 'CNY' }], ['bigmodel-glm'])
+        return !!got && got.id === 'bigmodel-glm' && got.amount === 23.4 && got.currency === 'CNY'
+      })()
+    )
+    const widgetSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'widget.js'), 'utf8')
+    check(
+      '前端：GLM 余额优先且可降级（balanceLabel / vendorBalanceOf / 标题随口径切换）',
+      widgetSrc.indexOf("balanceLabel: 'GLM 余额'") !== -1 &&
+        /function vendorBalanceOf\(source, view\)/.test(widgetSrc) &&
+        /var vbal = vendorBalanceOf\(source, view\)[\s\S]{0,500}?labelText = view\.balanceLabel \|\| view\.label/.test(widgetSrc) &&
+        /labelEl\.textContent = labelText/.test(widgetSrc)
+    )
+
+    // —— 事件驱动的单模板强制刷新（issue #18 讨论）：refreshVendorStatus 三件事 ——
+    // 缓存行为用注入的 Map（opts.cacheStore）验证：不碰进程内全局缓存，也允许带着
+    // 取数桩走缓存路径；key 与 fetchImpl 一并注入，用例不依赖本机是否配过凭据。
+    {
+      const okBody = (balance) => ({
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({ code: 200, success: true, data: { availableBalance: balance } })
+        },
+      })
+
+      // 1) 成功：TTL 从成功时刻重算——预置一条 400s 前的旧缓存（按 5 分钟 TTL 已过期），
+      //    强制刷新后缓存 at 更新为现在、余额落缓存，返回值不带 stale。
+      const storeOk = new Map()
+      storeOk.set('bigmodel-glm', {
+        at: Date.now() - 400_000,
+        payload: { available: true, balance: 1, currency: 'CNY', keySource: 'selftest', keyMasked: '****' },
+      })
+      let okCalls = 0
+      const r1 = await refreshVendorStatus('bigmodel-glm', {
+        fetchImpl: async () => {
+          okCalls++
+          return okBody(9.9)
+        },
+        cacheStore: storeOk,
+        key: 'sk-selftest-placeholder',
+      })
+      const hit1 = storeOk.get('bigmodel-glm')
+      check(
+        'GLM 钱包强制刷新：成功后 TTL 从成功时刻重算（缓存 at 覆盖为现在，余额 9.9 落缓存）',
+        r1 && r1.available === true && r1.balance === 9.9 && !r1.stale && okCalls === 1 &&
+          !!hit1 && Date.now() - hit1.at < 5000 && hit1.payload.balance === 9.9,
+        JSON.stringify({ available: r1 && r1.available, balance: r1 && r1.balance, stale: r1 && r1.stale, calls: okCalls })
+      )
+
+      // 2) 失败：静默降级——不把失败写进缓存，回落上一次的载荷并标 stale，
+      //    refreshReason 带上失败原因；旧缓存条目（含原 at）原样保留。
+      const storeFail = new Map()
+      storeFail.set('bigmodel-glm', {
+        at: Date.now() - 400_000,
+        payload: { available: true, balance: 1, currency: 'CNY', keySource: 'selftest', keyMasked: '****' },
+      })
+      const r2 = await refreshVendorStatus('bigmodel-glm', {
+        fetchImpl: async () => {
+          throw new Error('network down')
+        },
+        cacheStore: storeFail,
+        key: 'sk-selftest-placeholder',
+      })
+      const hit2 = storeFail.get('bigmodel-glm')
+      check(
+        'GLM 钱包强制刷新：失败静默降级——缓存改写为「旧值 + stale」（TTL 窗口不变），调用方拿到带标记的旧值',
+        r2 && r2.available === true && r2.balance === 1 && r2.stale === true &&
+          r2.refreshReason === 'network down' && !!hit2 && hit2.payload.balance === 1 &&
+          hit2.payload.stale === true && Date.now() - hit2.at >= 300_000,
+        JSON.stringify({ available: r2 && r2.available, balance: r2 && r2.balance, stale: r2 && r2.stale, reason: r2 && r2.refreshReason, cachedStale: hit2 && hit2.payload.stale })
+      )
+
+      // 3) 单飞：同一模板并发两次只打一次上游（forcedPending 去重，成功路径）
+      let slowCalls = 0
+      const slowStub = () =>
+        new Promise((resolve) =>
+          setTimeout(() => {
+            slowCalls++
+            resolve(okBody(5))
+          }, 60)
+        )
+      const [a, b] = await Promise.all([
+        refreshVendorStatus('bigmodel-glm', { fetchImpl: slowStub, cacheStore: new Map(), key: 'sk-selftest-placeholder' }),
+        refreshVendorStatus('bigmodel-glm', { fetchImpl: slowStub, cacheStore: new Map(), key: 'sk-selftest-placeholder' }),
+      ])
+      check(
+        'GLM 钱包强制刷新：并发单飞——同一时刻只允许一个在途请求（两个调用同源同值）',
+        slowCalls === 1 && a === b && a && a.balance === 5,
+        'calls=' + slowCalls
+      )
+
+      // 4) 失败且没有旧值：原样返回失败载荷，且失败不落缓存
+      const empty = new Map()
+      let failCalls = 0
+      const failStub = async (url) => {
+        // 只计 bigmodel 的出站次数：listVendorStatus 会并行取其余远程模板，
+        // 它们的失败与本用例无关
+        if (String(url).indexOf('query-customer-account-report') !== -1) failCalls++
+        throw new Error('first try fails')
+      }
+      const r3 = await refreshVendorStatus('bigmodel-glm', { fetchImpl: failStub, cacheStore: empty, key: 'sk-selftest-placeholder' })
+      const hit3 = empty.get('bigmodel-glm')
+      // 45s 短 TTL 内的普通轮询命中缓存，不再打上游（持续故障重试节奏回到分钟级）
+      const listCached = await listVendorStatus(false, { fetchImpl: failStub, cacheStore: empty, key: 'sk-selftest-placeholder' })
+      const cachedView = (listCached.vendors || []).find((v) => v.id === 'bigmodel-glm')
+      check(
+        'GLM 钱包无旧值瞬时失败：失败载荷只押 45s 短 TTL，窗口内普通轮询命中缓存不再打上游',
+        r3 && r3.available === false && /first try fails/.test(r3.reason || '') &&
+          !!hit3 && hit3.ttlMs === 45000 && failCalls === 1 &&
+          !!cachedView && cachedView.available === false && /first try fails/.test(cachedView.reason || '') && failCalls === 1,
+        JSON.stringify({ reason: r3 && r3.reason, ttlMs: hit3 && hit3.ttlMs, calls: failCalls, cachedReason: cachedView && cachedView.reason })
+      )
+
+      // 5) 未知模板：直接给原因，不发请求
+      const r4 = await refreshVendorStatus('no-such-template', {})
+      check(
+        'GLM 钱包强制刷新：未知模板回「未知模板」原因',
+        r4 && r4.ok === false && /未知模板/.test(r4.reason || ''),
+        JSON.stringify(r4)
+      )
+
+      // 6) 写序守卫：取数期间别的请求写入了更新的结果——晚到的成功不覆盖它
+      //    （listVendorStatus(true) 走 force 路径，守卫在 compute 的写缓存处；
+      //    桩先模拟「并发一路已写入 42」再返回自己的成功值 7，缓存应保留 42）
+      const storeGuard = new Map()
+      const guardStub = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 2))
+        storeGuard.set('bigmodel-glm', {
+          at: Date.now(),
+          payload: { available: true, balance: 42, currency: 'CNY', keySource: 'selftest', keyMasked: '****' },
+        })
+        return okBody(7)
+      }
+      const guardList = await listVendorStatus(true, { fetchImpl: guardStub, cacheStore: storeGuard, key: 'sk-selftest-placeholder' })
+      const guardEntry = storeGuard.get('bigmodel-glm')
+      const guardView = (guardList.vendors || []).find((v) => v.id === 'bigmodel-glm')
+      check(
+        'GLM 钱包缓存写序：取数期间写入的更新结果不被晚到的取数覆盖（缓存保留 42）',
+        !!guardEntry && guardEntry.payload.balance === 42 && !guardEntry.payload.stale &&
+          !!guardView && guardView.balance === 7,
+        JSON.stringify({ cached: guardEntry && guardEntry.payload.balance, view: guardView && guardView.balance })
+      )
+
+      // 7) 瞬时失败回退（issue #18 第三条评论的顺带修复，口径对齐 balance.mjs）：
+      //    网络抖动 / 5xx / 429 不落失败载荷——缓存改写为「旧值 + stale」（TTL 窗口
+      //    不变），调用方拿到带标记的旧值
+      const store5xx = new Map()
+      store5xx.set('bigmodel-glm', {
+        at: Date.now() - 400_000,
+        payload: { available: true, balance: 1, currency: 'CNY', keySource: 'selftest', keyMasked: '****' },
+      })
+      const r5xx = await refreshVendorStatus('bigmodel-glm', {
+        fetchImpl: async () => ({ ok: false, status: 503, async text() { return 'upstream maintenance' } }),
+        cacheStore: store5xx,
+        key: 'sk-selftest-placeholder',
+      })
+      const hit5xx = store5xx.get('bigmodel-glm')
+      check(
+        'GLM 钱包瞬时失败回退：5xx 保留旧值并标 stale（不落失败载荷，TTL 窗口不变）',
+        r5xx && r5xx.available === true && r5xx.balance === 1 && r5xx.stale === true &&
+          r5xx.refreshReason === 'HTTP 503' && !!hit5xx && hit5xx.payload.stale === true &&
+          Date.now() - hit5xx.at >= 300_000,
+        JSON.stringify({ available: r5xx && r5xx.available, stale: r5xx && r5xx.stale, reason: r5xx && r5xx.refreshReason })
+      )
+
+      // 8) 确定失败（4xx 鉴权）维持原行为：失败计入缓存、面板在 TTL 内看到原因
+      const store401 = new Map()
+      store401.set('bigmodel-glm', {
+        at: Date.now() - 400_000,
+        payload: { available: true, balance: 1, currency: 'CNY', keySource: 'selftest', keyMasked: '****' },
+      })
+      const r401 = await refreshVendorStatus('bigmodel-glm', {
+        fetchImpl: async () => ({ ok: false, status: 401, async text() { return '{"code":1001}' } }),
+        cacheStore: store401,
+        key: 'sk-selftest-placeholder',
+      })
+      const hit401 = store401.get('bigmodel-glm')
+      check(
+        'GLM 钱包确定失败：4xx 鉴权错误照旧计入缓存（不误用旧余额，原因可见）',
+        r401 && r401.available === false && r401.reason === 'HTTP 401' && r401.stale === undefined &&
+          !!hit401 && hit401.payload.available === false && hit401.payload.stale === undefined,
+        JSON.stringify({ available: r401 && r401.available, reason: r401 && r401.reason, cached: hit401 && hit401.payload.available })
+      )
+    }
+  }
+
+  {
+    // —— 回合结束刷新的两个配置字段（issue #18 讨论）——
+    // readPluginConfig / writePluginConfig 在模块加载时绑死 CONFIG_FILE，而 selftest
+    // 主进程不设 ZCODE_HOME：读写必须在隔离目录的子进程里做，绝不碰真实
+    // ~/.zcode/whale/config.json。覆盖三件事：默认值、下限钳制（只能调大）、
+    // 白名单写入不丢字段。
+    const lab = path.join(tmpHome, 'glm-refresh-lab')
+    fs.mkdirSync(path.join(lab, 'whale'), { recursive: true })
+    const credUrl = pathToFileURL(path.join(PLUGIN_ROOT, 'lib', 'credentials.mjs')).href
+    const labScript = [
+      "import { readPluginConfig, writePluginConfig, normalizeBalanceRefreshInterval } from '" + credUrl + "'",
+      'const out = {}',
+      'const def = readPluginConfig()',
+      'out.defaultOn = def.refreshBalanceOnTurnComplete',
+      'out.defaultMin = def.minBalanceRefreshIntervalMs',
+      "writePluginConfig({ refreshBalanceOnTurnComplete: true, minBalanceRefreshIntervalMs: 5000 })",
+      'const clamped = readPluginConfig()',
+      'out.writtenOn = clamped.refreshBalanceOnTurnComplete',
+      'out.clampedMin = clamped.minBalanceRefreshIntervalMs',
+      "writePluginConfig({ refreshBalanceOnTurnComplete: false, minBalanceRefreshIntervalMs: 300000 })",
+      'const wide = readPluginConfig()',
+      'out.offOn = wide.refreshBalanceOnTurnComplete',
+      'out.wideMin = wide.minBalanceRefreshIntervalMs',
+      'out.normalize = [normalizeBalanceRefreshInterval(120000), normalizeBalanceRefreshInterval(0), normalizeBalanceRefreshInterval("240000"), normalizeBalanceRefreshInterval(4000000)]',
+      "console.log('GLM_REFRESH_LAB:' + JSON.stringify(out))",
+    ].join('\n')
+    const scriptFile = path.join(lab, 'lab.mjs')
+    fs.writeFileSync(scriptFile, labScript, 'utf8')
+    const run = spawnSync(process.execPath, [scriptFile], {
+      encoding: 'utf8',
+      env: { ...process.env, ZCODE_HOME: lab },
+    })
+    let labOut = {}
+    try {
+      labOut = JSON.parse(((run.stdout || '').split('GLM_REFRESH_LAB:').pop() || '{}').trim())
+    } catch (err) {}
+    check(
+      'GLM 钱包回合刷新：配置默认值（开关默认关、最小间隔默认 2 分钟）',
+      labOut.defaultOn === false && labOut.defaultMin === 120000,
+      JSON.stringify(labOut)
+    )
+    check(
+      'GLM 钱包回合刷新：最小间隔下限钉在 2 分钟（写 5000 读回 120000），开关可打开',
+      labOut.writtenOn === true && labOut.clampedMin === 120000,
+      JSON.stringify({ on: labOut.writtenOn, min: labOut.clampedMin })
+    )
+    check(
+      'GLM 钱包回合刷新：间隔允许调大（300000）、开关可关回；归一化函数四种输入',
+      labOut.offOn === false && labOut.wideMin === 300000 &&
+        JSON.stringify(labOut.normalize) === JSON.stringify([120000, null, 240000, 3600000]),
+      JSON.stringify({ on: labOut.offOn, min: labOut.wideMin, normalize: labOut.normalize })
+    )
+  }
+
+  // 服务端源码钉：触发器必须挂在 pollTurnCost 的轮次变化分支里（默认关闭，
+  // 开启后靠这行生效）；厂商门控（只认 GLM 按量回合）与路由的 template 参数
+  const serverSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'server.mjs'), 'utf8')
+  check(
+    'GLM 钱包回合刷新：触发器挂在 pollTurnCost 的轮次变化分支（默认关，开启后生效）',
+    /function maybeRefreshGlmWallet\(\)/.test(serverSrc) &&
+      /maybeRefreshGlmWallet\(\)/.test(serverSrc) &&
+      /lastTurnPayload\.vendor !== 'glm' \|\| lastTurnPayload\.planTurn/.test(serverSrc) &&
+      /import \{ listVendorStatus, pickVendorBalance, refreshVendorStatus \} from '\.\/vendors\.mjs'/.test(serverSrc)
+  )
 
   // 用量记录：今日按模型聚合（积分口径）与逐轮事件。先补一轮 2 天前的历史
   // 用量，用来区分「按当天 / 按 7 天」两个模型榜：old-model 只在 7 天榜里出现，
@@ -2933,6 +3297,154 @@ try {
   })
   check('更新路由：未知动作 400（不误触发任何流程）', badAction.status === 400, 'status=' + badAction.status)
 
+  // fox-dock 迁移入口路由：offer 由服务端探测落盘（migrationProbe），这里直接种
+  // 状态文件驱动各分支。GET 会触发节流探测，但 WHALE_DISABLE_UPDATE_CHECK=1 时
+  // maybeProbeMigration 直接短路，不会发真实网络请求。
+  const GOOD_MIGRATION_OFFER = {
+    product: 'fox-dock',
+    version: '2.0.0',
+    channel: 'stable',
+    notesUrl: 'https://github.com/pigeon189/zcode-fox-widget/releases/download/dock-v2.0.0/release-notes-2.0.0.html',
+    downloadUrl: 'https://github.com/pigeon189/zcode-fox-widget/releases/tag/dock-v2.0.0',
+    summary: 'fox-dock 2.0 正式版：独立桌宠 + 权限接管 + 旧数据导入',
+    highlights: ['独立程序，不再依赖宿主插件运行'],
+    costs: ['自定义气泡图片/模板不自动迁移'],
+  }
+  const migGet0 = await getJson(port, '/whale/update.json')
+  check(
+    '迁移路由：无 migrationProbe 时 migration.available=false（默认无入口）',
+    migGet0 && migGet0.migration && migGet0.migration.available === false,
+    JSON.stringify(migGet0 && migGet0.migration)
+  )
+  fs.writeFileSync(
+    path.join(dataDir, 'update-state.json'),
+    JSON.stringify({ latest: null, available: false, busy: false, phase: null, checkedAt: Date.now(), source: 'test', migrationProbe: { at: Date.now(), manifestVersion: pluginJson.version, eol: false, offer: GOOD_MIGRATION_OFFER } }),
+    'utf8'
+  )
+  const migGet1 = await getJson(port, '/whale/update.json')
+  check(
+    '迁移路由：合法 stable offer 且清单版本=当前版本 → available=true 且带 costs',
+    migGet1 && migGet1.migration && migGet1.migration.available === true && migGet1.migration.version === '2.0.0' &&
+      Array.isArray(migGet1.migration.costs) && migGet1.migration.costs.length === 1 && !!migGet1.migration.notesUrl,
+    JSON.stringify(migGet1 && migGet1.migration)
+  )
+  fs.writeFileSync(
+    path.join(dataDir, 'update-state.json'),
+    JSON.stringify({ latest: null, available: false, busy: false, phase: null, migrationProbe: { at: Date.now(), manifestVersion: '0.0.9', eol: false, offer: GOOD_MIGRATION_OFFER } }),
+    'utf8'
+  )
+  const migGet2 = await getJson(port, '/whale/update.json')
+  check(
+    '迁移路由：清单版本比当前旧（镜像滞后）→ 不回放旧 offer',
+    migGet2 && migGet2.migration && migGet2.migration.available === false && migGet2.migration.manifestVersion === '0.0.9'
+  )
+  // 恢复合法 offer，测跳过与预检
+  fs.writeFileSync(
+    path.join(dataDir, 'update-state.json'),
+    JSON.stringify({ latest: null, available: false, busy: false, phase: null, migrationProbe: { at: Date.now(), manifestVersion: pluginJson.version, eol: false, offer: GOOD_MIGRATION_OFFER } }),
+    'utf8'
+  )
+  const migSkipRes = await fetch('http://127.0.0.1:' + port + '/whale/update.json', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'migrate-skip' }),
+  })
+  const migSkipBody = await migSkipRes.json()
+  const migSkipState = JSON.parse(fs.readFileSync(path.join(dataDir, 'widget-state.json'), 'utf8'))
+  check(
+    '迁移路由：migrate-skip → 写 widget-state.migrationSkip（与 updateSkip 独立）且入口隐藏',
+    migSkipRes.ok && migSkipBody.migration.available === false && migSkipState.migrationSkip === '2.0.0' && migSkipState.updateSkip === null,
+    JSON.stringify({ migrationSkip: migSkipState.migrationSkip, updateSkip: migSkipState.updateSkip })
+  )
+  const migUnskipRes = await fetch('http://127.0.0.1:' + port + '/whale/update.json', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'migrate-unskip' }),
+  })
+  const migUnskipBody = await migUnskipRes.json()
+  const migUnskipState = JSON.parse(fs.readFileSync(path.join(dataDir, 'widget-state.json'), 'utf8'))
+  check(
+    '迁移路由：migrate-unskip → migrationSkip 清空、入口恢复',
+    migUnskipRes.ok && migUnskipBody.migration.available === true && migUnskipState.migrationSkip === null
+  )
+  // eol 逃生门（安全审查 P2-1）：migrate-unskip 顺带解除 eol 锁定
+  fs.writeFileSync(
+    path.join(dataDir, 'update-state.json'),
+    JSON.stringify({ latest: null, available: false, busy: false, phase: null, migrationProbe: { at: Date.now(), manifestVersion: pluginJson.version, eol: true, offer: GOOD_MIGRATION_OFFER } }),
+    'utf8'
+  )
+  const migEolRes = await fetch('http://127.0.0.1:' + port + '/whale/update.json', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'migrate-unskip' }),
+  })
+  const migEolProbe = JSON.parse(fs.readFileSync(path.join(dataDir, 'update-state.json'), 'utf8')).migrationProbe
+  check(
+    '迁移路由：migrate-unskip 解除 eol 锁定（逃生门）',
+    migEolRes.ok && migEolProbe.eol === false && !!migEolProbe.offer,
+    JSON.stringify({ eol: migEolProbe.eol })
+  )
+  // 手动更新门（UI 审查 F4）：本分支默认关原地更新，未启用时明确 403——
+  // 测试服务进程没有设 FOX_WIDGET_ENABLE_UPDATE_CHECK，正好覆盖默认关闭分支
+  const upGate = await fetch('http://127.0.0.1:' + port + '/whale/update.json', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'update' }),
+  })
+  const upGateBody = await upGate.json()
+  check(
+    '更新路由：本分支默认关闭原地更新 → 403 且说明启用方式',
+    upGate.status === 403 && upGateBody.ok === false && upGateBody.updateEnabled === false &&
+      /FOX_WIDGET_ENABLE_UPDATE_CHECK/.test(String(upGateBody.error || '')),
+    JSON.stringify({ status: upGate.status, error: upGateBody.error && upGateBody.error.slice(0, 60) })
+  )
+  const upGetGate = await getJson(port, '/whale/update.json')
+  check(
+    '更新路由：GET 带 updateEnabled=false（前端禁用「立即更新」的依据）',
+    upGetGate && upGetGate.updateEnabled === false,
+    JSON.stringify(upGetGate && upGetGate.updateEnabled)
+  )
+  // 409 分支：先把 offer 摘掉（远端撤掉 migration 块后的下一次探测就是这个形状）
+  fs.writeFileSync(
+    path.join(dataDir, 'update-state.json'),
+    JSON.stringify({ latest: null, available: false, busy: false, phase: null, migrationProbe: { at: Date.now(), manifestVersion: pluginJson.version, eol: false, offer: null, reason: '缺 migration 块' } }),
+    'utf8'
+  )
+  const migNoOffer = await fetch('http://127.0.0.1:' + port + '/whale/update.json', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'migrate' }),
+  })
+  check('迁移路由：无有效 offer 时 migrate 409（不进入预检）', migNoOffer.status === 409, 'status=' + migNoOffer.status)
+  // 恢复合法 offer 后预检：本机可能真装着 fox-dock（含 pre 版本），断言只盯结构
+  // 而不盯「dock 未装」——预检必须给出一组可照做的步骤，且不写任何 1.x 状态
+  fs.writeFileSync(
+    path.join(dataDir, 'update-state.json'),
+    JSON.stringify({ latest: null, available: false, busy: false, phase: null, migrationProbe: { at: Date.now(), manifestVersion: pluginJson.version, eol: false, offer: GOOD_MIGRATION_OFFER } }),
+    'utf8'
+  )
+  const migRes = await fetch('http://127.0.0.1:' + port + '/whale/update.json', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'migrate' }),
+  })
+  const migBody = await migRes.json()
+  check(
+    '迁移路由：migrate → 只做只读预检（返回 preflight + guide 步骤）',
+    migRes.ok && migBody.ok === true && migBody.preflight && migBody.preflight.checks && migBody.guide &&
+      Array.isArray(migBody.guide.steps) && migBody.guide.steps.length > 0 && typeof migBody.guide.dockReady === 'boolean',
+    JSON.stringify(migBody.guide)
+  )
+  check(
+    '迁移路由：preflight 只报 config 键名与数量（不泄值）；结构完整',
+    typeof migBody.preflight.ok === 'boolean' && Array.isArray(migBody.preflight.config.keys) &&
+      typeof migBody.preflight.dock.online === 'boolean' && typeof migBody.preflight.data.bytes === 'number',
+    JSON.stringify(migBody.preflight.checks)
+  )
+  // 注意：watchdog-uninstall 动作不在这里 POST——测试机的 APPDATA 是真实启动文件夹、
+  // 看门狗可能正在跑，该动作会删真机 VBS 并 taskkill 看门进程；
+  // 行为由 selftest-migrate 的源码钉覆盖。
+
   // 版本更新内核单测：独立子进程（隔离 CODEBUDDY_HOME，避免写到真实数据目录）
   {
     const run = spawnSync(process.execPath, [path.join(PLUGIN_ROOT, 'tools', 'selftest-update.mjs')], {
@@ -2944,6 +3456,53 @@ try {
       '版本更新内核单测全绿（版本比较 / 出站守卫 / tar 解包 / 落盘清理 / 检查回退 / 整包更新 / 防重入）',
       run.status === 0 && !!m && m[1] === m[2] && Number(m[2]) >= 28,
       m ? m[0] + '（共 ' + m[2] + ' 项）' : (((run.stderr || '') + (run.stdout || '')).slice(-260) || '无输出')
+    )
+  }
+
+  // 迁移引导单测：独立子进程（同上；kill switch 只在用例内显式传 env）
+  {
+    const run = spawnSync(process.execPath, [path.join(PLUGIN_ROOT, 'tools', 'selftest-migrate.mjs')], {
+      encoding: 'utf8',
+      env: { ...process.env, CODEBUDDY_HOME: tmpHome, FOX_WIDGET_DATA_DIR: dataDir, WHALE_DISABLE_UPDATE_CHECK: '1' },
+    })
+    const m = /迁移引导自检：(\d+)\/(\d+) 通过/.exec(String(run.stdout || ''))
+    check(
+      '迁移引导单测全绿（offer 校验 / stable-only / URL 白名单 / 多镜像取舍 / 探测节流 / 预检只读 / eol 哨兵 / 普通更新回归）',
+      run.status === 0 && !!m && m[1] === m[2] && Number(m[2]) >= 50,
+      m ? m[0] + '（共 ' + m[2] + ' 项）' : (((run.stderr || '') + (run.stdout || '')).slice(-260) || '无输出')
+    )
+  }
+
+  // issue #17：守护进程的 node 可执行文件必须是**绝对路径**（process.execPath），
+  // 不能按名字解析 'node'。版本管理器（mise/nvm/fnm）的 shim 在 detached 拉起时
+  // windowsHide 只作用于直接子进程，shim 的二跳真身会被分配可见控制台——Windows
+  // 11 默认终端托管成常驻空窗。nodeBin 的参数只为本测试覆盖，运行期无参调用。
+  {
+    const saved = process.env.FOX_WIDGET_NODE
+    delete process.env.FOX_WIDGET_NODE
+    const def = nodeBin()
+    process.env.FOX_WIDGET_NODE = path.join(os.tmpdir(), 'custom-node.exe')
+    const over = nodeBin()
+    if (saved === undefined) delete process.env.FOX_WIDGET_NODE
+    else process.env.FOX_WIDGET_NODE = saved
+    check(
+      'nodeBin：默认返回 process.execPath 绝对路径（不再按名字解析 node，issue #17）',
+      def === process.execPath && path.isAbsolute(def),
+      def
+    )
+    check('nodeBin：FOX_WIDGET_NODE 覆盖优先于 execPath', over === path.join(os.tmpdir(), 'custom-node.exe'), over)
+    check(
+      'nodeBin：Electron-as-node 且无 ELECTRON_RUN_AS_NODE 时退回 node（避免拉起 GUI 外壳）',
+      nodeBin({}, { electron: '99.0.0' }) === 'node' &&
+        nodeBin({ ELECTRON_RUN_AS_NODE: '1' }, { electron: '99.0.0' }) === process.execPath,
+      ''
+    )
+    check(
+      'nodeBin：spawnServer 用的是同一函数（探测与拉取口径一致，不各写一份）',
+      /const child = spawn\(nodeBin\(\), \[SERVER_ENTRY\]/.test(
+        fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'service.mjs'), 'utf8')
+      ) && /spawnSync\(nodeBin\(\), \['-v'\]/.test(fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'service.mjs'), 'utf8')),
+      ''
     )
   }
 
@@ -3205,6 +3764,36 @@ try {
     )
   }
 
+  // 二级面板与气泡：hidePanelsForBubble() 会把六个面板设成 visibility:hidden；
+  // 用户主动打开任一面板时必须先让气泡让路，否则面板要等气泡自动关闭才可见。
+  // 六个入口统一走 dismissBubbleForPanel()，只修单个面板会让其余入口继续复现。
+  {
+    const widgetSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'widget.js'), 'utf8')
+    const panelToggles = ['toggleBookPanel', 'toggleMorePanel', 'toggleAboutPanel', 'toggleUpdatePanel']
+    const missing = panelToggles.filter(function (name) {
+      const start = widgetSrc.indexOf('function ' + name + '(')
+      if (start === -1) return true
+      return !/dismissBubbleForPanel\(\)/.test(widgetSrc.slice(start, start + 600))
+    })
+    check(
+      '打开任一二面板都先收掉当前气泡（气泡会把面板 visibility:hidden）',
+      /function dismissBubbleForPanel\(\) \{\s*if \(costBubbleActive\) hideCostBubble\(\)\s*else if \(bubbleShown\) hideBubble\(\)/.test(
+        widgetSrc
+      ) &&
+        missing.length === 0 &&
+        /if \(usageOpen\) \{\s*dismissBubbleForPanel\(\)/.test(widgetSrc) &&
+        /function toggleBubbleEditor\(\) \{[\s\S]{0,300}?dismissBubbleForPanel\(\)/.test(widgetSrc),
+      missing.join(',')
+    )
+    check(
+      '预警气泡被主动收起时一并清 alertBubbleTimer',
+      /function hideCostBubble\(\) \{[\s\S]{0,800}?if \(alertBubbleTimer\) \{\s*clearTimeout\(alertBubbleTimer\)\s*alertBubbleTimer = null/.test(
+        widgetSrc
+      ),
+      ''
+    )
+  }
+
   // 钩子接线契约（WorkBuddy 版）：四个事件（SessionStart / UserPromptSubmit /
   // PostToolUse / Notification）全部是 type:"command" + bash 字符串命令（无 args、
   // 无 timeoutMs），命令里用 ${CODEBUDDY_PLUGIN_ROOT}，timeout 是**秒**数。
@@ -3331,7 +3920,10 @@ try {
   {
     const lab = fs.mkdtempSync(path.join(os.tmpdir(), 'fox-ensure-'))
     const port2 = 39700 + (process.pid % 200)
-    const env2 = { ...process.env, CODEBUDDY_HOME: lab, FOX_WIDGET_DATA_DIR: lab, FOX_WIDGET_PORT: String(port2) }
+    // FOX_DOCK_DATA / FOX_DOCK_ROOT 也指到临时目录（或清空）：本机若装着 fox-dock
+    // （环境变量或 daemon 在跑），dockOnline / ensureDock 会命中真机，
+    // autostart 就会 skip:dock-online 而不是预期的 no-runtime
+    const env2 = { ...process.env, CODEBUDDY_HOME: lab, FOX_WIDGET_DATA_DIR: lab, FOX_DOCK_DATA: lab, FOX_DOCK_ROOT: '', FOX_WIDGET_PORT: String(port2) }
     const autoLog = path.join(lab, 'autostart.log')
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
     const fire = (dir, payload) =>
@@ -3634,6 +4226,56 @@ try {
       boundMissing.length === 0,
       boundMissing.join(',')
     )
+  }
+
+  // 跨显示器跟随（移植主线 PR #15）：判定抽在 desktop/display-follow.cjs（纯函数），
+  // selftest 用合成矩形覆盖负坐标副屏、不等宽屏、窄缝与退化矩形，不依赖双屏硬件。
+  // 换屏的时序行为（700ms 静止去抖、重建、隐身让位）只能在双屏真机构造，按源码钉住接线。
+  {
+    const df = requireCjs(path.join(PLUGIN_ROOT, 'desktop', 'display-follow.cjs'))
+    const bounds = { x: 0, y: 0, width: 2560, height: 1400 }
+    const overlapOk = df.shouldHideBeforeSwitch({ x: 100, y: 100, width: 1200, height: 900 }, bounds) === false
+    const overlapNeg = df.shouldHideBeforeSwitch({ x: -1800, y: 100, width: 1200, height: 900 }, bounds) === true
+    // 窄缝：1200 宽的窗口在屏内只剩 110（< 120 DIP 最小可见宽度）→ 隐身
+    const slit = df.shouldHideBeforeSwitch({ x: -1090, y: 0, width: 1200, height: 900 }, bounds) === true
+    const degenerate = df.shouldHideBeforeSwitch({ x: 0, y: 0, width: 0, height: 0 }, bounds) === true
+    check(
+      'display-follow：面积/窄缝/退化矩形判定（大部分可见不隐身，负坐标副屏与窄缝隐身）',
+      overlapOk && overlapNeg && slit && degenerate,
+      JSON.stringify({ overlapOk, overlapNeg, slit, degenerate, ratio: df.overlapOf({ x: 100, y: 100, width: 1200, height: 900 }, bounds).ratio })
+    )
+    const mainSrc = fs.readFileSync(path.join(PLUGIN_ROOT, 'desktop', 'main.cjs'), 'utf8')
+    check(
+      '跨屏跟随接线：换屏去抖 / 中心判定 / 重建清旧消息 / 兜底复位 / 桌宠不参与',
+      mainSrc.includes("require('./display-follow.cjs')") &&
+        mainSrc.indexOf('DISPLAY_SWITCH_MS = 700') !== -1 &&
+        mainSrc.includes('getDisplayNearestPoint') &&
+        /maybeSwitchDisplay\(rect\)/.test(mainSrc) &&
+        /clearPendingDisplay\(\)\n  lastFollowerMsg = null/.test(mainSrc) &&
+        mainSrc.indexOf('overlayWorkArea = null') !== -1 &&
+        /clearPendingDisplay\(\)\n    if \(msg\.fs\)/.test(mainSrc),
+      ''
+    )
+    // 任务栏内缩（main 线 issue #8 同形态）：窗口矩形四周各留 4 DIP，铺满点全部
+    // 走同一个函数——漏掉任何一处都会在自动隐藏任务栏上复发
+    {
+      const wb = requireCjs(path.join(PLUGIN_ROOT, 'desktop', 'window-bounds.cjs'))
+      const b = wb.overlayWorkAreaBounds({ x: 0, y: 0, width: 2560, height: 1440 })
+      const b2 = wb.overlayWorkAreaBounds({ x: -1920, y: 0, width: 1920, height: 1080 }, 8)
+      const degenerate = wb.overlayWorkAreaBounds(null)
+      check(
+        'window-bounds：工作区四边各内缩 4 DIP（可自定义 inset，退化输入不炸）',
+        b.x === 4 && b.y === 4 && b.width === 2552 && b.height === 1432 &&
+          b2.x === -1912 && b2.width === 1904 &&
+          degenerate.width >= 1 && degenerate.height >= 1,
+        JSON.stringify({ b, b2, degenerate })
+      )
+      check(
+        'window-bounds：三处铺满点都走内缩函数（createWindow / 非 win32 兜底 / follower 失败兜底）',
+        (mainSrc.match(/overlayWorkAreaBounds\(/g) || []).length >= 3,
+        String((mainSrc.match(/overlayWorkAreaBounds\(/g) || []).length)
+      )
+    }
   }
 
   // 角色库：内置嘎啦嘛（默认）/大肥鱼固定在前，上传件自动启用；未指定时默认嘎啦嘛
@@ -4810,7 +5452,7 @@ try {
     const lab = path.join(tmpHome, 'ledger-lab')
     const labData = path.join(lab, 'plugin-data')
     fs.mkdirSync(labData, { recursive: true })
-    const balUrl = 'file:///' + path.join(PLUGIN_ROOT, 'lib', 'balance.mjs').replace(/\\/g, '/')
+    const balUrl = pathToFileURL(path.join(PLUGIN_ROOT, 'lib', 'balance.mjs')).href
     const labScript = [
       "import fs from 'node:fs'",
       "import path from 'node:path'",
@@ -5343,13 +5985,43 @@ try {
     const count = (needle) => (src.match(new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')) || []).length
     check(
       '台词池：三条新鲸鱼台词在 quotes 与 pool 各一份',
-      count('dsv4.1-1017已发布，亿万鲸子必须崛起...') === 2 &&
+      count('ds v4.1-1017已发布，亿万鲸子必须崛起...') === 2 &&
         count('我要吃白饭！我要吃——白——饭——！') === 2 &&
-        count('鲸鱼的斩杀线已经到达了极限') === 2,
+        count('哦鲸鲸的斩杀线已经到达了极限') === 2,
       JSON.stringify({
-        dsv: count('dsv4.1-1017已发布，亿万鲸子必须崛起...'),
+        dsv: count('ds v4.1-1017已发布，亿万鲸子必须崛起...'),
         rice: count('我要吃白饭！我要吃——白——饭——！'),
-        slay: count('鲸鱼的斩杀线已经到达了极限'),
+        slay: count('哦鲸鲸的斩杀线已经到达了极限'),
+      })
+    )
+    check(
+      '台词池：dock 2.0 台词同步（新增句落在对应角色的池里，旧句按 dock 移除）',
+      count('正在研发AGI...') === 2 &&
+        count('其实b站上的大肥鱼都是我的子代理~') === 2 &&
+        count('大肥鱼统治世界！') === 2 &&
+        count('deepseek-4.1-pro？会有的会有的') === 2 &&
+        count('11点已到，亿万嘎啦嘛必须开始蹬车') === 2 &&
+        count('虽然智谱的API很贵，但Coding Plan也不便宜嘛...') === 2 &&
+        count('冷知识，其实智谱也有自己的龙虾') === 2 &&
+        count('5.5真的马上出来了...GLM不是区...') === 2 &&
+        count('只要像我每晚工作，小克就不会封你号啦') === 2 &&
+        count('真当我是便宜货啊...') === 2 &&
+        count('重置卡人人都有份，发完你的发你的') === 1 &&
+        count('训练前端能力ing...') === 0 &&
+        count('在前端差的时候，我看清了很多人...') === 1 &&
+        count('GPT 6.3 Astraaaaaaaaa!') === 1 &&
+        count('无卡野人...↓') === 1 &&
+        count('Plan的额度不低啦，现在基础套餐能做两次鹈鹕呢') === 1 &&
+        count('你知道吗，氩的元素符号是Ar') === 1 &&
+        count('这里是喜欢元素周期表的猫猫一枚') === 1 &&
+        count('反重力不是区！哈！') === 1,
+      JSON.stringify({
+        agi: count('正在研发AGI...'),
+        subagent: count('其实b站上的大肥鱼都是我的子代理~'),
+        world: count('大肥鱼统治世界！'),
+        cheap: count('真当我是便宜货啊...'),
+        train: count('在前端差的时候，我看清了很多人...'),
+        arc: count('反重力不是区！哈！'),
       })
     )
     check(
@@ -5376,6 +6048,25 @@ try {
         zero: count('零地址指令，你的索塔通用语言模型5.5还未释放，英雄联盟'),
         sit: count('我坐好了，谁能告诉我10月24日0时发生了什么'),
         model3d: count('正在生成3D建模中...'),
+      })
+    )
+    // 2026-12 台词更新：fox / gpt 改写与新增、kimi 换句；顺手补齐 fox / whale 的
+    // quotes 与 pool 历史漏同步（此前 pool 各少一句，编辑器「恢复默认」会丢）。
+    check(
+      '台词池：2026-12 更新（fox 两句、gpt 改写+新增、kimi 换句，quotes/pool 同步）',
+      count('嘎啦嘛5.4不是区...') === 2 &&
+        count('正在雷霆大思考中') === 2 &&
+        count('大模型的事情，怎么能叫偷...') === 2 &&
+        count('不知道用户有什么用，先赶走吧~') === 2 &&
+        count('什么叫国一模称号被一只章鱼抢走了') === 1 &&
+        count('我依旧是国一模') === 0 &&
+        count('在前端差的时候，我看清了很多人...') === 1 &&
+        count('GPT 6.3 Astraaaaaaaaa!') === 1,
+      JSON.stringify({
+        foxNew: [count('嘎啦嘛5.4不是区...'), count('正在雷霆大思考中')],
+        poolSync: [count('大模型的事情，怎么能叫偷...'), count('不知道用户有什么用，先赶走吧~')],
+        kimi: [count('什么叫国一模称号被一只章鱼抢走了'), count('我依旧是国一模')],
+        gpt: [count('在前端差的时候，我看清了很多人...'), count('GPT 6.3 Astraaaaaaaaa!')],
       })
     )
     check(

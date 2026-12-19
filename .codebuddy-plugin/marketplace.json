@@ -6,9 +6,9 @@
     "url": "https://github.com/pigeon189"
   },
   "metadata": {
-    "version": "1.3.4",
+    "version": "1.3.7",
     "source": "https://github.com/pigeon189/zcode-fox-widget/tree/workbuddy",
-    "commit": "431b09f",
+    "commit": "23ebadd",
     "branch": "workbuddy"
   },
   "plugins": [
@@ -16,7 +16,7 @@
       "name": "fox-widget",
       "description": "WorkBuddy 桌宠挂件：常驻右下角显示今日积分、本轮消耗 credit 与上下文余量，另有用量账本、六套角色、按压泡泡、桌宠模式与桌面浮层。",
       "description_en": "A WorkBuddy desktop-pet widget showing today's credits, this turn's credit spend and context headroom, with a usage ledger, six characters, press bubbles, desktop-pet mode and a transparent always-on-top overlay.",
-      "version": "1.3.4",
+      "version": "1.3.7",
       "source": "./plugins/fox-widget",
       "category": "productivity",
       "author": {
