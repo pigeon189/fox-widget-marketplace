@@ -12,8 +12,9 @@
 //               保留 Plan 类模板的挂载点（kind:'local-log' 分支仍在），
 //               将来若开放订阅额度接口可按同样形态重生。
 //   commandcode CommandCode 三重额度（kind:cmdgo，凭据现读反代本地配置）
-//   bigmodel-glm 按量计费账户（kind:tokens）：无公开余额接口（已验证），逐轮按
-//               GLM 价目从 token 用量计价；key 仅用于可用性判定（无探活，官方无可用接口）
+//   bigmodel-glm 智谱按量账户（kind:balance）：现金余额读账户报表接口
+//               data.availableBalance（issue #18 实测 Bearer key 可用；接口非公开
+//               文档，失败时展示层退回按 token 用量计价）
 //   openrouter  余额 = total_credits - total_usage（USD）
 //   moonshot-cn / moonshot-intl  Kimi 余额（人民币/美元，两套独立账号）
 //   zhipu-quota 智谱 Coding Plan 订阅窗口（kind:quota，读百分比与重置时间）
@@ -60,12 +61,17 @@ const num = (v) => {
 // 从厂商模板状态列表里挑「第一个抓到余额」的模板（source→模板按优先级传入）。
 // list 兼容两种形态：status 数组本身，或 listVendorStatus 的 {ok, vendors:[...]} 包装。
 // 只认 ok === true 且 balance 为数字的条目（available:false / 读失败的跳过）。
+// stale / refreshReason 随条目透传（事件驱动刷新失败后缓存里是「旧值 + 标记」，
+// 前端小字据此注明「余额为缓存值」——与 GLM Plan 卡的「数据截至」同一口径）。
 export function pickVendorBalance(list, templateIds) {
   const arr = Array.isArray(list) ? list : list && Array.isArray(list.vendors) ? list.vendors : []
   for (const id of Array.isArray(templateIds) ? templateIds : []) {
     const v = arr.find((x) => x && x.id === id)
     if (v && v.ok === true && typeof v.balance === 'number') {
-      return { id: v.id, amount: v.balance, currency: v.currency || 'CNY' }
+      const out = { id: v.id, amount: v.balance, currency: v.currency || 'CNY' }
+      if (v.stale) out.stale = true
+      if (v.refreshReason) out.refreshReason = v.refreshReason
+      return out
     }
   }
   return null
@@ -102,10 +108,29 @@ export const TEMPLATES = {
   },
   'bigmodel-glm': {
     name: 'GLM（BigModel 按量）',
-    kind: 'tokens',
+    // kind 从 tokens 改为 balance（issue #18）：按量账户读现金余额；余额接口失败时
+    // 展示层退回「今日已用」口径，不冒错、不挡使用。
+    kind: 'balance',
     currency: 'CNY',
-    note: '按量计费：逐轮按 GLM 价目从 token 用量计价；官方无公开余额接口',
+    note: '现金余额（data.availableBalance，CNY）；接口不可用时按本机 token 用量计价',
     envKeys: ['BIGMODEL_API_KEY', 'ZHIPU_API_KEY'],
+    balance: {
+      // 账户报表接口（issue #18 实测：Bearer API key 可用；无鉴权时 HTTP 200 +
+      // {code:1001}，所以必须先判 success/code 再取字段，不能只看 HTTP 状态）。
+      // 该接口不在 docs.bigmodel.cn 的公开文档里（console 口径），形状可能变化：
+      // 取不到就按「响应结构不符合模板」处理，由上层降级。
+      url: 'https://www.bigmodel.cn/api/biz/account/query-customer-account-report',
+      host: 'www.bigmodel.cn',
+      auth: 'Bearer {key}',
+      pick(data) {
+        const d = data && data.data
+        if (!data || data.success === false) return null
+        if (data.code !== undefined && Number(data.code) !== 200) return null
+        const amount = num(d && d.availableBalance)
+        if (amount === null) return null
+        return { amount, currency: 'CNY' }
+      },
+    },
   },
   openrouter: {
     name: 'OpenRouter',
@@ -555,10 +580,11 @@ export function resolveTemplateKey(templateId) {
 
 // ---------- 取数 ----------
 
-async function fetchJson(url, headers, timeoutMs = 15000) {
+async function fetchJson(url, headers, timeoutMs = 15000, fetchImpl) {
   // redirect:'error'（同 relays.mjs getJson）：模板 host 白名单只覆盖首跳，
   // 跟随重定向会跳进未校验的主机
-  const res = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) })
+  const doFetch = fetchImpl || fetch
+  const res = await doFetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) })
   const text = await res.text()
   if (!res.ok) throw new Error('HTTP ' + res.status)
   try {
@@ -575,7 +601,8 @@ async function fetchJson(url, headers, timeoutMs = 15000) {
 // 等于让 URL 自证清白，白名单校验会退化成只查协议/私有 IP，将来放开自定义 URL
 // 即成 SSRF 通道（v1.3.0 复审 S2）。缺 host 视为模板不合格，直接拒绝取数。
 // 导出供 selftest 校验白名单行为（不触发真实出站：白名单不过就没有 fetch）。
-export async function fetchFromTemplate(tpl, key) {
+// opts.fetchImpl：selftest 注入桩用（生产调用不带）。
+export async function fetchFromTemplate(tpl, key, opts = {}) {
   const section = tpl.kind === 'quota' ? tpl.quota : tpl.balance
   const host = typeof section.host === 'string' ? section.host.trim().toLowerCase() : ''
   if (!host) return { ok: false, reason: '模板未声明 host 白名单' }
@@ -590,7 +617,7 @@ export async function fetchFromTemplate(tpl, key) {
     headers = { Authorization: section.auth.replace('{key}', key) }
   }
   try {
-    const data = await fetchJson(url, headers)
+    const data = await fetchJson(url, headers, opts.timeoutMs || 15000, opts.fetchImpl)
     if (tpl.kind === 'quota') {
       const windows = section.pick(data)
       if (!windows) return { ok: false, reason: '响应结构不符合模板' }
@@ -602,7 +629,12 @@ export async function fetchFromTemplate(tpl, key) {
     }
     return { ok: true, kind: 'balance', balance: Number(picked.amount), currency: picked.currency }
   } catch (err) {
-    return { ok: false, reason: String((err && err.message) || err) }
+    const msg = String((err && err.message) || err)
+    // 瞬时/确定分类（issue #18 讨论）：网络抖动、超时、5xx、429 是瞬时的，走
+    // 「保留旧值 + stale」回退；4xx（鉴权/参数）与「结构不符」是确定失败，照旧
+    // 计入缓存（面板在 TTL 内看到同一个原因，不每个轮询周期都打一次上游）
+    const transient = !/HTTP \d{3}/.test(msg) || /HTTP (5\d\d|429)/.test(msg)
+    return { ok: false, reason: msg, transient }
   }
 }
 
@@ -614,7 +646,7 @@ const REMOTE_TTL_MS = 5 * 60_000
 // 轮询、cli vendors 可能同时打进来，缓存 TTL 只挡得住「先完成再来的」，挡不住并发
 const remotePending = new Map() // templateId -> Promise
 
-async function computeVendorStatus(templateId, force) {
+async function computeVendorStatus(templateId, force, opts = {}) {
   const tpl = TEMPLATES[templateId]
   const base = { id: templateId, name: tpl.name, kind: tpl.kind, currency: tpl.currency, note: tpl.note }
   if (tpl.kind === 'local-log') {
@@ -687,43 +719,113 @@ async function computeVendorStatus(templateId, force) {
       stale: payload.stale,
     }
   }
-  // 其余远程模板：带缓存取数
-  const cached = remoteCache.get(templateId)
-  if (!force && cached && Date.now() - cached.at < REMOTE_TTL_MS) {
+  // 其余远程模板：带缓存取数。WHALE_DISABLE_VENDOR_FETCH=1 是测试与研究用的
+  // 出网闸（selftest 的服务器子进程用）：此时不解缓存、不落缓存，只回键来源与
+  // 「已禁用」原因，保证测试绝不把占位 key 发到真实厂商。
+  const disabled = String(process.env.WHALE_DISABLE_VENDOR_FETCH || '') === '1'
+  // opts.cacheStore 只给 selftest 注入桩用：测「TTL 重置 / 失败保留旧值」这类缓存
+  // 行为需要带着取数桩走缓存路径（否则 useCache=false，缓存逻辑是测不到的分支），
+  // 注入独立 Map 也避免污染进程内全局缓存。
+  const store = opts.cacheStore || remoteCache
+  const useCache = !disabled && (!opts.fetchImpl || !!opts.cacheStore)
+  const cached = useCache ? store.get(templateId) : null
+  // ttlMs：条目可自带更短的缓存窗（瞬时失败且无旧值时的失败载荷只押 45s，
+  // 避免把「查询失败」钉死 5 分钟，重试节奏回到分钟级）；缺省用 5 分钟
+  if (useCache && !force && cached && Date.now() - cached.at < (cached.ttlMs || REMOTE_TTL_MS)) {
     return { ...base, ...cached.payload, cached: true }
   }
-  const { key, source } = resolveTemplateKey(templateId)
+  // opts.key 只给 selftest 的注入桩用：不给的话用例会依赖开发机上是否配过这把 key，
+  // 干净的 CI（临时 ZCODE_HOME、无 vendorKeys）必然落到「未配置凭据」分支，
+  // 于是同一条用例在本机能过、在 CI 必挂。
+  const { key, source } = opts.key ? { key: opts.key, source: 'selftest' } : resolveTemplateKey(templateId)
+  // 取数起点：写缓存时用它判断「有没有别的请求已经写入比我更新的结果」（见下）
+  const startedAt = Date.now()
   let payload
   if (!key) payload = { available: false, reason: '未配置凭据（环境变量，或 ${CODEBUDDY_PLUGIN_DATA}/config.json 的 vendorKeys）' }
-  else payload = await fetchFromTemplate(tpl, key)
+  else if (disabled) payload = { available: false, reason: '测试环境禁用出网（WHALE_DISABLE_VENDOR_FETCH=1）' }
+  else payload = await fetchFromTemplate(tpl, key, opts)
   payload.keySource = key ? source : 'none'
   payload.keyMasked = maskKey(key)
-  remoteCache.set(templateId, { at: Date.now(), payload })
+  // 归一：模板取数成功时 payload 只有 ok（pickVendorBalance 按 ok 判定），而对外
+  // 视图（cli vendors / 面板）按 available 判断——不补这一笔，余额拉取成功的厂商
+  // 会被显示成「不可用」。以取数结果为准，缺省时由 ok 推出 available。
+  if (payload.available === undefined && payload.ok !== undefined) payload.available = !!payload.ok
+  // 取数没成（available=false）分两类（issue #18 讨论，回退口径对齐 balance.mjs）：
+  //   瞬时失败（网络抖动 / 超时 / 5xx / 429，fetchFromTemplate 标 transient）：
+  //   不落失败载荷——调用方拿到「旧值 + stale 标记」；缓存里的现值若可用也改写为
+  //   同一份带标记的载荷（at 保持该现值的原值，TTL 窗口不变）。两个不变式：
+  //   回落取缓存**现值**而非函数开头的快照（取数期间普通轮询可能已写入更新的
+  //   结果）；改写不得把条目 at 拉回更旧（cur.at 更新时只回传不改写，别让旧的
+  //   成功值盖掉并发刚写入的确定失败原因）。
+  //   确定失败（鉴权 4xx、结构不符、未配置凭据）：维持原行为——失败计入缓存，
+  //   面板在 TTL 内看到同一个原因，不每个轮询周期都打一次上游。成功与确定失败
+  //   的写缓存都受 startedAt 写序守卫约束：别的请求已写入更新条目时不覆盖。
+  const settled = payload.available !== false
+  if (useCache && !settled && payload.transient === true) {
+    const cur = store.get(templateId)
+    const fallback = cur && cur.payload && cur.payload.available
+      ? cur
+      : cached && cached.payload && cached.payload.available ? cached : null
+    if (fallback) {
+      const marked = { ...fallback.payload, stale: true, refreshReason: payload.reason }
+      if (!cur || fallback.at >= cur.at) store.set(templateId, { at: fallback.at, payload: marked })
+      return { ...base, ...marked, cached: true }
+    }
+    // 没有可用旧值：失败原因照常给调用方，但只押 45s 短 TTL 而不是 5 分钟——
+    // 持续故障的重试节奏回到分钟级，也不会把「查询失败」钉死在缓存里
+    store.set(templateId, { at: Date.now(), ttlMs: 45_000, payload })
+    return { ...base, ...payload }
+  }
+  if (useCache) {
+    const cur = store.get(templateId)
+    if (!cur || cur.at <= startedAt) store.set(templateId, { at: Date.now(), payload })
+  }
   return { ...base, ...payload }
 }
 
 // 单个模板的状态（带并发去重）。force=true 时跳过缓存与去重，用于菜单里的手动刷新。
-function vendorStatus(templateId, force) {
-  if (force) return computeVendorStatus(templateId, true)
+function vendorStatus(templateId, force, opts = {}) {
+  if (force || opts.fetchImpl) return computeVendorStatus(templateId, !!force, opts)
   const pending = remotePending.get(templateId)
   if (pending) return pending
-  const task = computeVendorStatus(templateId, false).finally(() => {
+  const task = computeVendorStatus(templateId, false, opts).finally(() => {
     if (remotePending.get(templateId) === task) remotePending.delete(templateId)
   })
   remotePending.set(templateId, task)
   return task
 }
 
+// 事件驱动的单模板强制刷新（issue #18 讨论）：回合结束时可对 GLM 按量钱包做一次
+// 直连上游的刷新，绕过 5 分钟缓存，但同一模板同一时刻只允许一个在途（forcedPending
+// 与普通读取的 remotePending 相互独立——force 语义本来就不与缓存读取合流）。
+// 失败语义与普通路径一致（computeVendorStatus 内统一处理）：瞬时失败回落「旧值 +
+// stale」且不落失败载荷，确定失败照旧计入缓存。
+// 备注：单飞合并时第二个调用者的 opts 会被忽略（返回第一个的结果）——当前唯一
+// 调用方（回合触发器）的 opts 恒定相同，若未来出现不同 opts 的调用方需先收口。
+const forcedPending = new Map()
+export function refreshVendorStatus(templateId, opts = {}) {
+  if (!TEMPLATES[templateId]) {
+    return Promise.resolve({ ok: false, available: false, reason: '未知模板: ' + templateId })
+  }
+  const pending = forcedPending.get(templateId)
+  if (pending) return pending
+  const task = computeVendorStatus(templateId, true, opts).finally(() => {
+    if (forcedPending.get(templateId) === task) forcedPending.delete(templateId)
+  })
+  forcedPending.set(templateId, task)
+  return task
+}
+
 // 汇总全部模板。并发取数（原先串行 await 26 个模板，最慢的那个决定整体耗时），
 // 并把整批汇总本身做 in-flight 合并。
 let listInFlight = null
-export async function listVendorStatus(force) {
-  if (!force && listInFlight) return listInFlight
+export async function listVendorStatus(force, opts = {}) {
+  if (!force && !opts.fetchImpl && listInFlight) return listInFlight
   const task = (async () => {
     const out = await Promise.all(
       Object.keys(TEMPLATES).map(async (id) => {
         try {
-          return await vendorStatus(id, force)
+          return await vendorStatus(id, force, opts)
         } catch (err) {
           return { id, name: TEMPLATES[id].name, kind: TEMPLATES[id].kind, available: false, reason: String((err && err.message) || err) }
         }

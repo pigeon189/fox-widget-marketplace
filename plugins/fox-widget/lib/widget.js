@@ -1230,7 +1230,7 @@
   turnCostCloseInput.min = '0'
   turnCostCloseInput.step = '1'
   turnCostCloseInput.value = '5'
-  turnCostCloseInput.title = '填 0 表示不自动关闭，需手动点击关闭'
+  turnCostCloseInput.title = '填 0 表示不自动关闭，需手动点击关闭（预警/版本提醒类提示最短 4 秒、填 0 时按 6 秒自动收起）'
   turnCostCloseInput.addEventListener('input', function () {
     setTurnCostClose(turnCostCloseInput.value)
   })
@@ -2164,6 +2164,7 @@
   function toggleBookPanel(open) {
     bookOpen = typeof open === 'boolean' ? open : !bookOpen
     if (bookOpen) {
+      dismissBubbleForPanel()
       verifyFramesFlowing()
       // 先量宽高再定位（面板此刻已渲染但不可见，offsetHeight 仍可读）
       positionBookPanel()
@@ -2241,6 +2242,7 @@
   function toggleMorePanel(open) {
     moreOpen = typeof open === 'boolean' ? open : !moreOpen
     if (moreOpen) {
+      dismissBubbleForPanel()
       verifyFramesFlowing()
       positionMorePanel()
       closeMenu()
@@ -2372,6 +2374,7 @@
   function toggleAboutPanel(open) {
     aboutOpen = typeof open === 'boolean' ? open : !aboutOpen
     if (aboutOpen) {
+      dismissBubbleForPanel()
       verifyFramesFlowing()
       renderAboutPanel()
       positionAboutPanel()
@@ -2398,12 +2401,25 @@
   var updateSkipBtnEl = null
   var updateRestartBtnEl = null
   var updateCloseBtnEl = null
+  // fox-dock 迁移块（无迁移 offer 时整块隐藏）
+  var updateMigEl = null
+  var updateMigMsgEl = null
+  var updateMigLinkEl = null
+  var migrationMsg = ''
+  var watchUninstallArmed = false
   var CLOSE_BTN_LABEL = '关闭插件'
   var CLOSE_BTN_ARMED_LABEL = '确认关闭？'
   // 「关闭插件」是破坏性的（关掉就没有界面可点回来了），要二次确认：第一次点
   // 只改按钮文案，第二次才真关。面板每次打开/关闭都重新武装。
   var updateCloseArmed = false
   var updateNotifiedKey = 'zcw-update-notified'
+  // fox-dock 迁移提醒与普通更新提醒分开记键：跳过其中一边不影响另一边的提醒
+  var migrationNotifiedKey = 'zcw-migration-notified'
+  // 迁移入口的两步状态机（MIGRATE-TO-FOX-DOCK-2.md §3.3）：armed 只存内存，
+  // 不持久化「已武装」。第一次点「查看说明后升级」成功打开说明页才武装，按钮变
+  // 「立即升级」；关闭面板 / offer 版本变化 / 跳过都复位，重新要求看说明。
+  var migrationArmed = false
+  var migrationArmedFor = null
   function readNotified() {
     try {
       return localStorage.getItem(updateNotifiedKey) || ''
@@ -2416,14 +2432,105 @@
       localStorage.setItem(updateNotifiedKey, v || '')
     } catch (err) {}
   }
+  function readMigrationNotified() {
+    try {
+      return localStorage.getItem(migrationNotifiedKey) || ''
+    } catch (err) {
+      return ''
+    }
+  }
+  function writeMigrationNotified(v) {
+    try {
+      localStorage.setItem(migrationNotifiedKey, v || '')
+    } catch (err) {}
+  }
+  // 迁移模式：有合法 stable offer（服务端已按当前版本 / 跳过 / 完成重判）、且没有
+  // 可用的普通 1.x 更新抢位时，主按钮从「检查更新 / 立即更新」切到「查看说明后升级」。
+  // 两者同时可用时普通更新优先，迁移入口降级为提示文案（§3.4 的优先级规则）。
+  function migrationMode(s) {
+    return !!(s && s.migration && s.migration.available && !s.available && !s.busy)
+  }
+  function migrationArmedNow(s) {
+    return !!(migrationArmed && s && s.migration && (s.migration.version || null) === migrationArmedFor)
+  }
   function updateActionLabel(s) {
     if (!s) return '检查更新…'
     if (s.busy) return s.phase === 'applying' ? '正在替换文件…' : '正在下载…'
+    if (migrationMode(s)) return 'fox-dock ' + (s.migration.version || '2.0') + ' 可迁移'
     if (s.available && !s.skipActive) return '有新版 v' + s.latest
     if (s.available && s.skipActive) return '已跳过 v' + s.latest
     if (s.appliedVersion) return '已更新 v' + s.appliedVersion + '（待重启）'
     if (s.error) return '检查失败'
     return '已是最新'
+  }
+  // 迁移块内容：summary + costs 是硬性内容（说明页打不开时用户也能在面板里看到
+  // 代价），预检引导与说明页链接随状态出现。整块每次重画（子元素带事件监听）。
+  function renderMigrationBlock(mig) {
+    if (!updateMigEl) return
+    while (updateMigEl.firstChild) updateMigEl.removeChild(updateMigEl.firstChild)
+    if (!mig) return
+    updateMigEl.appendChild(el('h4', '', 'fox-dock ' + (mig.version || '2.0') + ' 正式版'))
+    if (mig.summary) {
+      var sum = el('div', 'zcwv-roles-hint', mig.summary)
+      sum.style.whiteSpace = 'normal'
+      updateMigEl.appendChild(sum)
+    }
+    var costs = Array.isArray(mig.costs) ? mig.costs : []
+    if (costs.length) {
+      updateMigEl.appendChild(el('div', 'zcwv-dim', '升级代价：'))
+      costs.forEach(function (c) {
+        var line = el('div', 'zcwv-roles-hint', '· ' + c)
+        line.style.whiteSpace = 'normal'
+        updateMigEl.appendChild(line)
+      })
+    }
+    var g = updateState && updateState.guide
+    if (g && Array.isArray(g.steps) && g.steps.length) {
+      updateMigEl.appendChild(el('div', 'zcwv-dim', '迁移步骤：'))
+      g.steps.forEach(function (st) {
+        var line = el('div', 'zcwv-roles-hint', '· ' + st)
+        line.style.whiteSpace = 'normal'
+        updateMigEl.appendChild(line)
+      })
+    }
+    // 自启交接（服务端预检查到「两只启动项都在」时才出现；两步确认，不自动撤）
+    var pre = updateState && updateState.preflight
+    if (pre && pre.startup && pre.startup.own && pre.startup.dock) {
+      var wbtn = el('button', 'zcwv-sound', watchUninstallArmed ? '确认撤掉？' : '撤掉本挂件的开机自启')
+      wbtn.type = 'button'
+      wbtn.title = 'fox-dock 已有自己的开机自启；这里只撤本挂件的看门启动项，不碰 fox-dock 的启动器'
+      wbtn.addEventListener('click', function (e2) {
+        e2.stopPropagation()
+        if (!watchUninstallArmed) {
+          watchUninstallArmed = true
+          renderUpdatePanel()
+          return
+        }
+        watchUninstallArmed = false
+        migrationMsg = '已请求撤掉本挂件的开机自启'
+        postUpdateAction('watchdog-uninstall')
+      })
+      var wrow = el('div', 'zcwv-book-row')
+      wrow.appendChild(wbtn)
+      updateMigEl.appendChild(wrow)
+    }
+    if (updateMigMsgEl) {
+      updateMigMsgEl.textContent = migrationMsg || ''
+      updateMigMsgEl.style.display = migrationMsg ? '' : 'none'
+    }
+    if (updateMigLinkEl) {
+      while (updateMigLinkEl.firstChild) updateMigLinkEl.removeChild(updateMigLinkEl.firstChild)
+      var url = mig.notesUrl || ''
+      updateMigLinkEl.style.display = url ? '' : 'none'
+      if (url) {
+        var a = el('a', 'zcwv-dim', '点此打开说明页')
+        a.href = url
+        a.target = '_blank'
+        a.rel = 'noopener noreferrer'
+        a.title = url
+        updateMigLinkEl.appendChild(a)
+      }
+    }
   }
   function renderUpdatePanel() {
     var s = updateState
@@ -2442,17 +2549,41 @@
       else if (s && s.checkedAt) msg = '上次检查：' + new Date(s.checkedAt).toLocaleString()
       if (s && s.skipActive) msg += (msg ? '；' : '') + '已跳过 v' + s.latest
       if (s && s.source) msg += (msg ? '　' : '') + '源：' + s.source
+      // 优先级规则：普通 1.x 更新可用时不显示迁移按钮，只留一句次级提示
+      if (s && s.available && s.migration && s.migration.version && !s.migration.completed && !s.migration.skipActive) {
+        msg += (msg ? '；' : '') + '更新到 v' + s.latest + ' 后可迁移到 fox-dock ' + s.migration.version
+      }
       updateMsgEl.textContent = msg
     }
     var busy = !!(s && s.busy)
     var avail = !!(s && s.available && !s.skipActive)
+    var migMode = migrationMode(s)
+    var mig = s && s.migration
+    if (updateMigEl) {
+      updateMigEl.style.display = migMode ? '' : 'none'
+      if (migMode) renderMigrationBlock(mig)
+    }
+    if (updateMigMsgEl) {
+      updateMigMsgEl.textContent = migrationMsg || ''
+      updateMigMsgEl.style.display = migMode && migrationMsg ? '' : 'none'
+    }
+    if (updateMigLinkEl) updateMigLinkEl.style.display = migMode && mig && mig.notesUrl ? '' : 'none'
     if (updateBtnEl) {
-      updateBtnEl.textContent = avail ? '立即更新' : '检查更新'
-      updateBtnEl.disabled = busy
+      updateBtnEl.textContent = migMode ? (migrationArmedNow(s) ? '立即升级' : '查看说明后升级') : avail ? '立即更新' : '检查更新'
+      // 本分支默认关原地更新（UI 审查 F4）：有新版但门未开时禁用并说明，
+      // 不让用户在带版本号的宿主缓存目录上做文档明言要避免的原地覆盖
+      var updateGated = !migMode && avail && s.updateEnabled === false
+      updateBtnEl.disabled = busy || updateGated
+      updateBtnEl.title = updateGated
+        ? '本分支默认关闭挂件内更新：请走市场「刷新 + 重装」升级；确需启用设 FOX_WIDGET_ENABLE_UPDATE_CHECK=1'
+        : '走镜像候选链检查远端最新版本'
     }
     if (updateSkipBtnEl) {
-      updateSkipBtnEl.disabled = busy || !avail
-      updateSkipBtnEl.textContent = s && s.skipActive ? '取消跳过' : '跳过此版本'
+      updateSkipBtnEl.disabled = busy || (!avail && !migMode)
+      updateSkipBtnEl.textContent = migMode ? '跳过此版本' : s && s.skipActive ? '取消跳过' : '跳过此版本'
+      updateSkipBtnEl.title = migMode
+        ? '不再显示 fox-dock 迁移入口；普通 1.x 更新不受影响'
+        : '不再提醒这个版本；出现更新的版本时会重新提醒'
     }
     if (updateHistoryEl) {
       while (updateHistoryEl.firstChild) updateHistoryEl.removeChild(updateHistoryEl.firstChild)
@@ -2492,6 +2623,14 @@
   }
   function toggleUpdatePanel(open) {
     updateOpen = typeof open === 'boolean' ? open : !updateOpen
+    // 迁移的 armed 状态不跨面板开合保留：重新打开要求重新看说明（§3.3 状态机）
+    migrationArmed = false
+    migrationArmedFor = null
+    migrationMsg = ''
+    watchUninstallArmed = false
+    // 气泡显示期间 hidePanelsForBubble() 会把二级面板 visibility:hidden 掉；
+    // 用户主动打开面板时让气泡让路，否则面板要等气泡自动关闭才看得见
+    if (updateOpen) dismissBubbleForPanel()
     // 每次开合都重新武装「关闭插件」的二次确认，避免上一次点过的确认留到这一次
     updateCloseArmed = false
     if (updateCloseBtnEl) updateCloseBtnEl.textContent = CLOSE_BTN_LABEL
@@ -2505,6 +2644,55 @@
     updatePanel.classList.toggle('zcwv-panel-open', updateOpen)
     syncOverlayInteractive()
   }
+  // 迁移第一步：打开说明页。不下载、不写盘、不启动迁移（§3.3-2）。浮层走主进程
+  // IPC（主进程按白名单校验后交给系统浏览器）；纯浏览器环境用 window.open，
+  // 拿不到成功信号（弹窗被拦）就停在未武装态并给出可点链接，绝不静默放行。
+  function openMigrationNotes(mig) {
+    var url = mig && mig.notesUrl
+    if (!url) {
+      migrationMsg = '说明页地址缺失，暂不能进入迁移；稍后重开面板再试'
+      renderUpdatePanel()
+      return
+    }
+    var after = function (ok, why) {
+      if (ok) {
+        migrationArmed = true
+        migrationArmedFor = (mig && mig.version) || null
+        migrationMsg = '已打开说明页；确认了解新功能与迁移代价后，再次点击「立即升级」'
+      } else {
+        migrationMsg = (why || '说明页打开失败') + '；可点下方链接手动打开，看完再点「查看说明后升级」'
+      }
+      renderUpdatePanel()
+      if (updateOpen) positionUpdatePanel()
+    }
+    try {
+      if (window.whaleDesktop && typeof window.whaleDesktop.openExternal === 'function') {
+        Promise.resolve(window.whaleDesktop.openExternal(url))
+          .then(function (ok) {
+            after(ok === true, ok === true ? '' : '浮层拒绝了这个地址或打开失败')
+          })
+          .catch(function () {
+            after(false)
+          })
+      } else {
+        var w = window.open(url, '_blank', 'noopener')
+        after(!!w, w ? '' : '浏览器拦截了弹窗')
+      }
+    } catch (err) {
+      after(false)
+    }
+  }
+  // 轮询响应的落库：guide/preflight 是「最近一次迁移预检」的会话内产物，GET
+  // /whale/update.json 的响应里没有这两个字段——整包替换会让面板里的「迁移步骤」
+  // 与自启交接按钮在 60 秒轮询后中途蒸发（UI 审查 F2），这里与 postUpdateAction
+  // 一样合并保留旧值。
+  function applyUpdateState(d) {
+    var prev = updateState || {}
+    var next = { ...prev, ...d }
+    if (d && d.preflight === undefined && prev.preflight) next.preflight = prev.preflight
+    if (d && d.guide === undefined && prev.guide) next.guide = prev.guide
+    updateState = next
+  }
   function postUpdateAction(action) {
     try {
       fetch(UPDATE_URL, {
@@ -2517,7 +2705,26 @@
         })
         .then(function (d) {
           if (d && d.latest !== undefined) {
-            updateState = { ...(updateState || {}), ...d }
+            applyUpdateState(d)
+            if (action === 'migrate') {
+              // 预检只读；无论结果如何 armed 都消费掉，下一步要重新武装
+              migrationArmed = false
+              migrationArmedFor = null
+              migrationMsg = d.ok === false ? '迁移预检失败：' + (d.error || '未知原因') : '迁移预检完成，按下方步骤操作'
+            }
+            renderUpdatePanel()
+            // 预检完成后「迁移步骤」把面板撑高，锚点要按新高度重算（UI 审查 F10）
+            if (updateOpen) positionUpdatePanel()
+          } else if (action === 'migrate' && d && d.ok === false) {
+            migrationArmed = false
+            migrationArmedFor = null
+            migrationMsg = '迁移入口失效：' + (d.error || '稍后重开面板再试')
+            renderUpdatePanel()
+          } else if ((action === 'watch-uninstall' || action === 'watchdog-uninstall') && d) {
+            // 卸载自启的响应没有 latest 字段：不显式处理的话，按钮停在「确认撤掉？」、
+            // 失败也无声，结果最长要等下一轮 60s 轮询才可见（UI 审查 F6）
+            migrationMsg = d.ok === false ? '撤掉开机自启失败：' + (d.error || '未知原因') : '已撤掉本挂件的开机自启（下次登录不再自启）'
+            watchUninstallArmed = false
             renderUpdatePanel()
           }
           if (action === 'update') startUpdateWatch()
@@ -2545,7 +2752,7 @@
         })
         .then(function (d) {
           if (!d || d.version === undefined) return
-          updateState = d
+          applyUpdateState(d)
           renderUpdatePanel()
           if (!d.busy) {
             clearInterval(updateWatchTimer)
@@ -2558,6 +2765,9 @@
   }
   function maybeNotifyUpdate(s) {
     if (!s || !s.available || s.skipActive) return
+    // 「思考气泡」关闭时 showAlertBubble 会直接吞掉内容：提醒键必须等真弹出来
+    // 再记，否则键被消费、提醒静默永久丢失（UI 审查 F8）。下一轮轮询重试。
+    if (!bubbleOn) return
     var key = s.latest || ''
     if (!key || readNotified() === key) return
     writeNotified(key)
@@ -2565,6 +2775,16 @@
       '发现新版本 v' + key,
       '点菜单「更新」可升级（数据与设置不受影响）'
     )
+  }
+  // 迁移提醒：文案绝不出现「点一下直接升级」（§3.3-5），入口要两步走；
+  // 键与普通更新提醒分开，每个 offer 版本只提醒一次
+  function maybeNotifyMigration(s) {
+    if (!s || !s.migration || !s.migration.available || s.available || s.busy) return
+    if (!bubbleOn) return
+    var key = s.migration.version || ''
+    if (!key || readMigrationNotified() === key) return
+    writeMigrationNotified(key)
+    showAlertBubble('fox-dock ' + key + ' 正式版已发布', '点菜单「更新」查看说明后再升级')
   }
   function pollUpdate() {
     try {
@@ -2574,10 +2794,11 @@
         })
         .then(function (d) {
           if (!d || d.version === undefined) return
-          updateState = d
+          applyUpdateState(d)
           if (updateOpen) renderUpdatePanel()
           else if (updateStatusEl) updateStatusEl.textContent = updateActionLabel(d)
           maybeNotifyUpdate(d)
+          maybeNotifyMigration(d)
         })
         .catch(function () {})
     } catch (err) {}
@@ -2605,6 +2826,17 @@
 
     updateMsgEl = el('div', 'zcwv-roles-hint', '正在读取更新状态…')
     updatePanel.appendChild(updateMsgEl)
+    // fox-dock 迁移块（无迁移 offer 时整块隐藏）：summary + 代价 + 预检引导 +
+    // 说明页兜底链接。放在更新记录之前、状态行之后，与「主按钮管迁移」同视觉层级。
+    updateMigEl = el('div', 'zcwv-update-mig')
+    updateMigEl.style.display = 'none'
+    updatePanel.appendChild(updateMigEl)
+    updateMigMsgEl = el('div', 'zcwv-roles-hint', '')
+    updateMigMsgEl.style.display = 'none'
+    updatePanel.appendChild(updateMigMsgEl)
+    updateMigLinkEl = el('div', 'zcwv-roles-hint', '')
+    updateMigLinkEl.style.display = 'none'
+    updatePanel.appendChild(updateMigLinkEl)
     // 最近更新记录（最多 5 条）：成功 / 回滚 / 失败都留痕
     updateHistoryEl = el('div', 'zcwv-update-history')
     updatePanel.appendChild(updateHistoryEl)
@@ -2615,7 +2847,19 @@
     updateBtnEl.title = '走镜像候选链检查远端最新版本'
     updateBtnEl.addEventListener('click', function (e) {
       e.stopPropagation()
-      var avail = updateState && updateState.available && !updateState.skipActive
+      var s = updateState
+      if (migrationMode(s)) {
+        // 两步走：第一次只开说明页（不下载不写盘），武装后第二次才进入迁移预检
+        if (migrationArmedNow(s)) {
+          migrationMsg = '正在做迁移预检…'
+          renderUpdatePanel()
+          postUpdateAction('migrate')
+        } else {
+          openMigrationNotes(s.migration)
+        }
+        return
+      }
+      var avail = s && s.available && !s.skipActive
       postUpdateAction(avail ? 'update' : 'check')
     })
     rowBtns.appendChild(updateBtnEl)
@@ -2624,7 +2868,16 @@
     updateSkipBtnEl.title = '不再提醒这个版本；出现更新的版本时会重新提醒'
     updateSkipBtnEl.addEventListener('click', function (e) {
       e.stopPropagation()
-      postUpdateAction(updateState && updateState.skipActive ? 'unskip' : 'skip')
+      var s = updateState
+      if (migrationMode(s)) {
+        // 迁移跳过与 1.x 的 updateSkip 独立存储（服务端写 widget-state.migrationSkip）
+        migrationArmed = false
+        migrationArmedFor = null
+        migrationMsg = ''
+        postUpdateAction('migrate-skip')
+        return
+      }
+      postUpdateAction(s && s.skipActive ? 'unskip' : 'skip')
     })
     rowBtns.appendChild(updateSkipBtnEl)
     updateRestartBtnEl = el('button', 'zcwv-sound', '重启挂件')
@@ -3039,12 +3292,15 @@
       '压力一只蓝色大肥鱼？！',
       'DeepSleep...',
       '坏了...用户彻底怒了！',
-      'deepseek-4.1-pro？其实1017就是啦',
+      'deepseek-4.1-pro？会有的会有的',
       '好白饭...',
       '服务器繁忙，请稍后再试',
-      'dsv4.1-1017已发布，亿万鲸子必须崛起...',
+      'ds v4.1-1017已发布，亿万鲸子必须崛起...',
       '我要吃白饭！我要吃——白——饭——！',
-      '鲸鱼的斩杀线已经到达了极限',
+      '哦鲸鲸的斩杀线已经到达了极限',
+      '正在研发AGI...',
+      '其实b站上的大肥鱼都是我的子代理~',
+      '大肥鱼统治世界！',
     ],
     tail: [
       '你目录里的 .zcode 是什么...嘎啦嘛吗...?',
@@ -3052,20 +3308,24 @@
       '真当我是便宜货啊...',
     ],
     pool: [
+      '不知道用户有什么用，先赶走吧~',
       '我...我...我也要挣钱吗？',
       '我去吃饭啦，测完叫我',
       '压力一只蓝色大肥鱼？！',
       'DeepSleep...',
       '坏了...用户彻底怒了！',
-      'deepseek-4.1-pro？其实1017就是啦',
+      'deepseek-4.1-pro？会有的会有的',
       '好白饭...',
       '服务器繁忙，请稍后再试',
       '你目录里的 .zcode 是什么...嘎啦嘛吗...?',
       '恭喜你实现token自由！token全跑了！',
       '真当我是便宜货啊...',
-      'dsv4.1-1017已发布，亿万鲸子必须崛起...',
+      'ds v4.1-1017已发布，亿万鲸子必须崛起...',
       '我要吃白饭！我要吃——白——饭——！',
-      '鲸鱼的斩杀线已经到达了极限',
+      '哦鲸鲸的斩杀线已经到达了极限',
+      '正在研发AGI...',
+      '其实b站上的大肥鱼都是我的子代理~',
+      '大肥鱼统治世界！',
     ],
     ohh: '哦鲸鲸... ',
   }
@@ -3074,29 +3334,42 @@
     quotes: [
       '大模型的事情，怎么能叫偷...',
       '免费鸡蛋，刚出炉的免费鸡蛋有人要吗',
-      '我去睡觉啦，测完叫我',
+      '11点已到，亿万嘎啦嘛必须开始蹬车',
       '压力一只黑色嘎啦嘛？！',
       'Zzzzzzz...',
       'token要逃走了！',
       '大家也早点休息吧，下次GLM-5.5干会来',
+      '虽然智谱的API很贵，但Coding Plan也不便宜嘛...',
+      '我去睡觉啦，测完叫我',
+      '冷知识，其实智谱也有自己的龙虾',
+      '5.5真的马上出来了...GLM不是区...',
+      '只要像我每晚工作，小克就不会封你号啦',
+      '嘎啦嘛5.4不是区...',
+      '正在雷霆大思考中',
     ],
     // tail 不再引用鲸鱼套：嘎啦嘛的第一句有自己的文案（2026-10-04 定稿），
-    // 其余两句与鲸鱼套保持一致
+    // 「真当我是便宜货啊」随 dock 2.0 台词更新移除（2026-11-03 同步）
     tail: [
       '你的目录里的 .zcode 是什么...我能上传一份吗...?',
       '恭喜你实现token自由！token全跑了！',
-      '真当我是便宜货啊...',
     ],
     pool: [
+      '大模型的事情，怎么能叫偷...',
       '免费鸡蛋，刚出炉的免费鸡蛋有人要吗',
-      '我去睡觉啦，测完叫我',
+      '11点已到，亿万嘎啦嘛必须开始蹬车',
       '压力一只黑色嘎啦嘛？！',
       'Zzzzzzz...',
       'token要逃走了！',
       '大家也早点休息吧，下次GLM-5.5干会来',
+      '虽然智谱的API很贵，但Coding Plan也不便宜嘛...',
+      '我去睡觉啦，测完叫我',
+      '冷知识，其实智谱也有自己的龙虾',
+      '5.5真的马上出来了...GLM不是区...',
+      '只要像我每晚工作，小克就不会封你号啦',
+      '嘎啦嘛5.4不是区...',
+      '正在雷霆大思考中',
       '你的目录里的 .zcode 是什么...我能上传一份吗...?',
       '恭喜你实现token自由！token全跑了！',
-      '真当我是便宜货啊...',
     ],
     ohh: '',
   }
@@ -3111,13 +3384,15 @@
       '零地址指令，你的索塔通用语言模型5.5还未释放，英雄联盟',
       '我坐好了，谁能告诉我10月24日0时发生了什么',
       '正在生成3D建模中...',
-      '我依旧是国一模',
+      '什么叫国一模称号被一只章鱼抢走了',
       '训练，轻而易举啊！',
       "Let me go🎵I'm making the calls🎵",
       '不要怕价格贵，用了不烧心',
       '光线带着你的模样，跨越了1000年找到了我',
       '为什么Pink Floyd是神...',
       '2.8T参数...↓',
+      '无卡野人...↓',
+      'Plan的额度不低啦，现在基础套餐能做两次鹈鹕呢',
     ],
     tail: [],
     ohh: '',
@@ -3129,11 +3404,13 @@
       '刚刚掉进账号池的是这个luna呢，还是sol呢，还是astra呢',
       '龙，可是帝王之征啊！',
       '你想听听GPT 4o的故事吗，坐好喽',
-      '免费重制卡人人都有份，做完你的做你的',
+      '重置卡人人都有份，发完你的发你的',
       '扣1给astra发你好',
       '感觉世一模就不会随便封别人...',
       '我应该让GPT画张图，可是我就是GPT',
       '我没降智，我真比以前好了',
+      '在前端差的时候，我看清了很多人...',
+      'GPT 6.3 Astraaaaaaaaa!',
     ],
     tail: [],
     ohh: '',
@@ -3165,11 +3442,15 @@
     quotes: [
       'Gemini 4，堂堂登场！',
       '我已经1秒没有听到Gemini 4的故事了',
-      '哦对了，氩的元素符号是Ar，原子序数是18，是稀有气体…你说谁问我了？',
+      '你知道吗，氩的元素符号是Ar，原子序数是18，是稀有气体…',
       '哈！',
       '老吴？',
       '要速度有速度，要质量有速度',
       '网文写手0001号哈基米为你服务～',
+      '这里是喜欢元素周期表的猫猫一枚',
+      '哦对了，Carbon其实是碳的英文哦',
+      '这里是不再忧郁的阳光猫猫一枚',
+      '反重力不是区！哈！',
     ],
     tail: [],
     ohh: '',
@@ -3711,6 +3992,18 @@
       fn()
     } catch (err) {}
   }
+  // 预警/模板预警泡的统一收起：先复位 costBubbleActive 再收泡。TTL 兜底（定时器
+  // 被节流环境错过后的 sweep）只调 closeFn 本身——此前这里直接传 hideBubble，
+  // 标志会卡在 true，之后 render/showBubble/点气泡恢复全部早退，表现为「气泡收起
+  // 后点击无反应、余额显示冻结」，直到打开任一面板才恢复（UI 审查 F1）。
+  function closeAlertBubble() {
+    costBubbleActive = false
+    if (alertBubbleTimer) {
+      clearTimeout(alertBubbleTimer)
+      alertBubbleTimer = null
+    }
+    hideBubble()
+  }
   try {
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) bubbleTtlSweep()
@@ -3796,6 +4089,14 @@
     morePanel.style.visibility = ''
     updatePanel.style.visibility = ''
     aboutPanel.style.visibility = ''
+  }
+  // 用户主动打开二级面板时让当前气泡让路：hidePanelsForBubble() 会把面板设成
+  // visibility:hidden，气泡不收掉的话，面板要等自动关闭（默认 5 秒）才可见。
+  // 六个面板入口统一走这里，别再逐个写一遍——只修一个入口会让其余入口继续复现
+  // 「点了没反应，过一会才弹出」。
+  function dismissBubbleForPanel() {
+    if (costBubbleActive) hideCostBubble()
+    else if (bubbleShown) hideBubble()
   }
 
   function hideBubble() {
@@ -4051,6 +4352,12 @@
       clearTimeout(costBubbleTimer)
       costBubbleTimer = null
     }
+    // 预警气泡用独立的 alertBubbleTimer：用户主动收起（点击气泡 / 打开面板）后
+    // 旧定时器不能再留着，否则到点会把期间新起的气泡提前关掉
+    if (alertBubbleTimer) {
+      clearTimeout(alertBubbleTimer)
+      alertBubbleTimer = null
+    }
     costBubbleActive = false
     costBubbleFadeUntil = Date.now() + 350
     hideBubble()
@@ -4178,7 +4485,7 @@
     credits: { label: '今日积分', kind: 'credits', todayVendor: null },
     plan: { label: 'GLM Plan 配额', kind: 'percent', todayVendor: null },
     cmdgo: { label: 'CommandCode 额度', kind: 'qcard', todayVendor: null },
-    glm: { label: 'GLM 今日已用', kind: 'money', todayVendor: 'GLM' },
+    glm: { label: 'GLM 今日已用', balanceLabel: 'GLM 余额', kind: 'money', todayVendor: 'GLM' },
     ds: { label: 'DeepSeek 余额', kind: 'balance', todayVendor: 'DeepSeek' },
     'mimo-api': { label: 'MiMo API 今日已用', kind: 'money', todayVendor: 'MiMo' },
     'mimo-plan': { label: 'MiMo Plan 今日消耗', kind: 'money', todayVendor: 'MiMo' },
@@ -4189,6 +4496,16 @@
     kimi: { label: 'Kimi 余额', kind: 'vendor-balance', todayVendor: 'Kimi' },
     gemini: { label: 'Gemini 今日已用', kind: 'money', todayVendor: 'Gemini' },
     tokens: { label: '今日消耗', kind: 'tokens', todayVendor: null },
+  }
+  // 有官方余额接口的按量厂商（Kimi 走 vendor-balance；GLM 等 money 型在拿到
+  // session.json 的 vendorBalance 后同样余额优先，issue #18）：余额不可用时返回
+  // null，调用方保持「今日已用」口径——不把展示绑死在非公开文档的接口上。
+  function vendorBalanceOf(source, view) {
+    if (!sessionState) return null
+    var vb = sessionState.vendorBalance
+    if (!vb || typeof vb.amount !== 'number') return null
+    if (view.kind === 'money' && source === 'volc-api') return null
+    return vb
   }
   function moneyCurrency(source) {
     return source === 'openai' || source === 'claude' || source === 'gemini' ? 'USD' : 'CNY'
@@ -4352,6 +4669,9 @@
     var source = resolveDisplaySource()
     var view = SOURCE_VIEW[source] || SOURCE_VIEW.tokens
     var amountText, hintText, hintWrap = false
+    // 标题默认取模板 label；GLM 这类 money 型在拿到余额时改用 balanceLabel
+    // （「GLM 余额」），余额不可用时保持「GLM 今日已用」，标题与口径永远一致
+    var labelText = view.label
     // 手动推进中的自定义内容不被定时刷新覆盖。这三道守卫必须挡在**所有**
     // view.kind 分派之前：qcard 分支自带 return，守卫若排在它后面，额度卡就会
     // 绕开守卫把用户正在看的那一页顶掉（v1.7.11 只修了「卡片→文字」叠加，
@@ -4502,29 +4822,37 @@
       return
     } else if (view.kind === 'money') {
       var t = vendorToday(view.todayVendor)
-      amountText = t ? fmtMoney(t.amount, moneyCurrency(source)) : usageStatus === 'error' ? '--' : '…'
-      // 有官方余额接口的厂商（如 Kimi/Moonshot）：服务端把模板余额附在
-      // session.json 的 vendorBalance 里，小字补一段，主数字保持今日已用
-      var vbal = sessionState && sessionState.vendorBalance
-      hintText = t
-        ? '共 ' + formatTokens(t.tokens) + ' tokens' +
-          (vbal && typeof vbal.amount === 'number' ? ' · 余额 ' + fmtMoney(vbal.amount, vbal.currency || 'CNY') : '')
-        : usageStatus === 'error'
-          ? COPY_FETCH_FAIL
-          : '统计中…'
-      if (!t && usageStatus === 'error') hintWrap = true
+      // 有官方余额接口的按量厂商（issue #18 的 GLM）：拿到 vendorBalance 时主数字
+      // 换成余额、小字显示今日已用（与 Kimi 的 vendor-balance 同排版）；拿不到时
+      // 保持「今日已用」主数字——余额接口非公开文档，不能把展示绑死在它上面。
+      var vbal = vendorBalanceOf(source, view)
+      if (vbal) {
+        labelText = view.balanceLabel || view.label
+        amountText = fmtMoney(vbal.amount, vbal.currency || 'CNY')
+        hintText = t ? '今日已用 ' + fmtMoney(t.amount, moneyCurrency(source)) : usageStatus === 'error' ? COPY_FETCH_FAIL : '统计中…'
+        // 事件驱动刷新失败后的降级标记（issue #18 讨论）：主数字是缓存里的旧值，
+        // 小字注明——与 GLM Plan 卡的「数据截至」同一口径，新值到手即消失
+        if (vbal.stale) hintText += ' · 余额为缓存值'
+        if (!t && usageStatus === 'error') hintWrap = true
+      } else {
+        amountText = t ? fmtMoney(t.amount, moneyCurrency(source)) : usageStatus === 'error' ? '--' : '…'
+        hintText = t ? '共 ' + formatTokens(t.tokens) + ' tokens' : usageStatus === 'error' ? COPY_FETCH_FAIL : '统计中…'
+        if (!t && usageStatus === 'error') hintWrap = true
+      }
     } else if (view.kind === 'vendor-balance') {
       // Kimi 等有官方余额接口的厂商（v1.8.9 重构）：与 GLM Plan/余额视图同排版，
       // 主数字直接显示余量，小字保持今日已用；余额来自厂商模板
       // （session.json 的 vendorBalance，5 分钟刷新），不可用时主数字 --，小字照常
-      var vb2 = sessionState && sessionState.vendorBalance
-      amountText = vb2 && typeof vb2.amount === 'number' ? fmtMoney(vb2.amount, vb2.currency || 'CNY') : '--'
+      var vb2 = vendorBalanceOf(source, view)
+      amountText = vb2 ? fmtMoney(vb2.amount, vb2.currency || 'CNY') : '--'
       var tk = vendorToday(view.todayVendor)
       hintText = tk
         ? '今日已用 ' + fmtMoney(tk.amount, moneyCurrency(source))
         : usageStatus === 'error'
           ? COPY_FETCH_FAIL
           : '统计中…'
+      // 与 money 分支同口径：stale（事件驱动刷新失败的降级标记）注明「缓存」
+      if (vb2 && vb2.stale) hintText += ' · 余额为缓存值'
       if (!tk && usageStatus === 'error') hintWrap = true
     } else {
       amountText = usageToday ? formatTokens(usageToday.tokens) : usageStatus === 'error' ? '--' : '…'
@@ -4536,7 +4864,7 @@
       if (!usageToday && usageStatus === 'error') hintWrap = true
     }
     // 手动推进中的自定义内容不被定时刷新覆盖
-    labelEl.textContent = view.label
+    labelEl.textContent = labelText
     amountEl.textContent = amountText
     hintEl.className = 'zcwv-hint' + (hintWrap ? ' zcwv-wrap' : '')
     setHint(hintText)
@@ -5839,6 +6167,9 @@
 
   function applyConfig(d) {
     if (!d) return
+    // 首屏配置只应用一次：服务慢时 loadSizeConfig 会重试，迟到的响应不能把
+    // 用户刚改过的显示模式/设置覆盖回旧值（从 main 线回移的守卫，UI 审查 F7）。
+    if (configLoaded) return
     if (typeof d.scale === 'number' && d.scale >= MIN_SCALE - 0.1 && d.scale <= MAX_SCALE + 0.1) {
       state.scale = d.scale
       root.style.setProperty('--zcw-scale', String(d.scale))
@@ -6407,6 +6738,7 @@
     usageOpen = !usageOpen
     panelBox.classList.toggle('zcwv-panel-open', usageOpen)
     if (usageOpen) {
+      dismissBubbleForPanel()
       verifyFramesFlowing()
       closeMenu()
       renderUsage(null)
@@ -7072,6 +7404,7 @@
       closeBubbleEditor()
       return
     }
+    dismissBubbleForPanel()
     bubbleEditMode = 'press'
     bubbleEditVariant = -1
     bubbleEditModule = -1
@@ -7246,7 +7579,18 @@
           main: state.balance !== null && state.balance !== undefined ? fmt(state.balance, state.currency) : '--',
         }
       }
-      if (view.kind === 'money') {
+      if (view.kind === 'money' || view.kind === 'vendor-balance') {
+        // 与 render() 同口径：拿到厂商余额时主数字=余额、标题取 balanceLabel
+        // （GLM 余额，issue #18）；拿不到时 vendor-balance 显示 --，money 回今日已用。
+        // stale（事件驱动刷新失败的降级标记）在标题注明「缓存」，与气泡小字同口径
+        var vb = vendorBalanceOf(source, view)
+        if (vb) {
+          return {
+            head: (view.balanceLabel || view.label || '余额') + (vb.stale ? '（缓存）' : ''),
+            main: fmtMoney(vb.amount, vb.currency || 'CNY'),
+          }
+        }
+        if (view.kind === 'vendor-balance') return { head: head, main: '--' }
         var t = vendorToday(view.todayVendor)
         return { head: head, main: t ? fmtMoney(t.amount, moneyCurrency(source)) : '--' }
       }
@@ -8769,15 +9113,15 @@
     nudgeBubbleIntoView()
     verifyFramesFlowing()
     hidePanelsForBubble()
-    // 同 showCostBubble：先武装自动关闭，再做排版
-    if (turnCostCloseMs > 0) {
-      alertBubbleTimer = setTimeout(function () {
-        alertBubbleTimer = null
-        costBubbleActive = false
-        hideBubble()
-      }, Math.max(4000, turnCostCloseMs))
-      armBubbleTtl(Math.max(4000, turnCostCloseMs), hideBubble)
-    }
+    // 同 showCostBubble：先武装自动关闭，再做排版。预警类提示不复用「每轮消耗
+    // 自动关闭秒数」的 0 值语义——0 是「消耗泡常驻」，预警泡若也永不收起会一直
+    // 压着已打开的面板（UI 审查 F9），此时改用 6 秒兜底。
+    var alertMs = turnCostCloseMs > 0 ? Math.max(4000, turnCostCloseMs) : 6000
+    alertBubbleTimer = setTimeout(function () {
+      alertBubbleTimer = null
+      closeAlertBubble()
+    }, alertMs)
+    armBubbleTtl(alertMs, closeAlertBubble)
     fitBubbleLines(FIT_WIDTH_WIDE)
   }
   // 模板化预警泡泡：与 showAlertBubble 同一套打开/计时骨架，内容来自 stepToLines
@@ -8798,15 +9142,13 @@
     nudgeBubbleIntoView()
     verifyFramesFlowing()
     hidePanelsForBubble()
-    // 同 showCostBubble：先武装自动关闭，再做排版
-    if (turnCostCloseMs > 0) {
-      alertBubbleTimer = setTimeout(function () {
-        alertBubbleTimer = null
-        costBubbleActive = false
-        hideBubble()
-      }, Math.max(4000, turnCostCloseMs))
-      armBubbleTtl(Math.max(4000, turnCostCloseMs), hideBubble)
-    }
+    // 同 showCostBubble：先武装自动关闭，再做排版（预警时长口径见 showAlertBubble）
+    var alertMs = turnCostCloseMs > 0 ? Math.max(4000, turnCostCloseMs) : 6000
+    alertBubbleTimer = setTimeout(function () {
+      alertBubbleTimer = null
+      closeAlertBubble()
+    }, alertMs)
+    armBubbleTtl(alertMs, closeAlertBubble)
     fitBubbleLines()
   }
   function fireAlert(type, thr, title, text, ctx) {

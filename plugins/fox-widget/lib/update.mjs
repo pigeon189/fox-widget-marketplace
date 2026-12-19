@@ -400,7 +400,9 @@ export async function readBodyLimited(res, maxBytes, label) {
 }
 
 export async function fetchVersionText(url, opts = {}) {
-  const res = await fetchWithTimeout(url, CHECK_TIMEOUT_MS, opts)
+  // timeoutMs：迁移探测（lib/migrate.mjs）按 8s 总预算递减超时复用本函数；
+  // 不传时维持原有 CHECK_TIMEOUT_MS，1.x 探测行为不变
+  const res = await fetchWithTimeout(url, opts.timeoutMs || CHECK_TIMEOUT_MS, opts)
   if (!res.ok) throw new Error('HTTP ' + res.status)
   const buf = await readBodyLimited(res, 256 * 1024, '版本响应')
   return buf.toString('utf8')
@@ -1111,6 +1113,30 @@ export async function applyUpdateFiles(files, version, roots, opts = {}) {
 export async function runUpdate(opts = {}) {
   const state = readUpdateState()
   if (state.busy) return { ok: false, error: '已有更新任务在进行' }
+  // EOL 哨兵（可选分支，MIGRATE-TO-FOX-DOCK-2.md §4-4）：远端清单显式 eol:true 且
+  // 被迁移探测记下时，下载前只读拦截并改为迁移公告。三重门槛防滥用（安全审查 P2-1）：
+  // eol 必须与合法 migration offer 同清单出现、必须仍在本轮探测结果里（无粘滞），
+  // 且宣告版本要过 tag 真实性核对——被篡改镜像伪造的「更高版本」通常没有真实 tag。
+  // 没有 migrationProbe 或其中 eol 已解除时，普通更新行为与从前一致。
+  const probe = state.migrationProbe
+  if (probe && probe.eol === true && probe.offer) {
+    let tagReal = false
+    try {
+      // tag 核对遇网络错误按「存在」处理（宁可拦，别把真 eol 放过）
+      tagReal = await verifyReleaseTag(probe.manifestVersion, opts)
+    } catch (err) {}
+    if (!tagReal) {
+      // 版本核对不过 = 哨兵被伪造，当场解除并放行本次更新
+      writeUpdateState({ migrationProbe: { ...probe, eol: false, reason: 'eol 版本核对失败，已解除' } })
+    } else {
+      writeUpdateState({
+        phase: 'error',
+        message: '1.x 更新已停止维护：请按更新面板的 fox-dock 2.0 迁移引导操作',
+        error: 'eol-blocked',
+      })
+      return { ok: false, error: '1.x 更新已停止维护（eol）：请按迁移引导升级到 fox-dock 2.0' }
+    }
+  }
   const current = pluginVersion()
   let latest = state.latest
   writeUpdateState({ busy: true, busySince: Date.now(), phase: 'downloading', progress: 0, message: '正在下载 v' + (latest || '?'), error: null })
